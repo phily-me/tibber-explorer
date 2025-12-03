@@ -1,0 +1,337 @@
+"""CLI utility functions and helpers."""
+
+import webbrowser
+from functools import wraps
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, urlparse
+
+import click
+from rich.console import Console
+
+from tibber_explorer.auth import OAuthClient
+
+console = Console()
+
+
+class OAuthCallbackHandler(BaseHTTPRequestHandler):
+    """Handle OAuth callback requests."""
+
+    # Class variables to capture callback data
+    authorization_code: str | None = None
+    state: str | None = None
+    error: str | None = None
+
+    def do_GET(self) -> None:
+        """Handle GET request to callback endpoint."""
+        parsed = urlparse(self.path)
+
+        if parsed.path == "/callback":
+            params = parse_qs(parsed.query)
+
+            if "error" in params:
+                OAuthCallbackHandler.error = params["error"][0]
+                self._send_error_response("Authorization failed")
+            elif "code" in params and "state" in params:
+                OAuthCallbackHandler.authorization_code = params["code"][0]
+                OAuthCallbackHandler.state = params["state"][0]
+                self._send_success_response()
+            else:
+                self._send_error_response("Invalid callback parameters")
+        else:
+            self._send_error_response("Invalid path")
+
+    def _send_success_response(self) -> None:
+        """Send success HTML response."""
+        html = """
+        <html>
+        <head>
+            <title>Authorization Successful</title>
+            <style>
+                body {
+                    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+                    display: flex;
+                    justify-content: center;
+                    align-items: center;
+                    height: 100vh;
+                    margin: 0;
+                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+                }
+                .container {
+                    background: white;
+                    padding: 3rem;
+                    border-radius: 10px;
+                    box-shadow: 0 10px 40px rgba(0,0,0,0.2);
+                    text-align: center;
+                }
+                h1 { color: #667eea; margin-bottom: 1rem; }
+                p { color: #666; }
+            </style>
+        </head>
+        <body>
+            <div class="container">
+                <h1>✓ Authorization Successful!</h1>
+                <p>You can close this window and return to the terminal.</p>
+            </div>
+        </body>
+        </html>
+        """
+        self.send_response(200)
+        self.send_header("Content-type", "text/html")
+        self.end_headers()
+        self.wfile.write(html.encode())
+
+    def _send_error_response(self, message: str) -> None:
+        """Send error HTML response."""
+        html = f"""
+        <html>
+        <head>
+            <title>Authorization Failed</title>
+            <style>
+                body {{
+                    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+                    display: flex;
+                    justify-content: center;
+                    align-items: center;
+                    height: 100vh;
+                    margin: 0;
+                    background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%);
+                }}
+                .container {{
+                    background: white;
+                    padding: 3rem;
+                    border-radius: 10px;
+                    box-shadow: 0 10px 40px rgba(0,0,0,0.2);
+                    text-align: center;
+                }}
+                h1 {{ color: #f5576c; margin-bottom: 1rem; }}
+                p {{ color: #666; }}
+            </style>
+        </head>
+        <body>
+            <div class="container">
+                <h1>✗ Authorization Failed</h1>
+                <p>{message}</p>
+            </div>
+        </body>
+        </html>
+        """
+        self.send_response(400)
+        self.send_header("Content-type", "text/html")
+        self.end_headers()
+        self.wfile.write(html.encode())
+
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        """Suppress default logging."""
+        pass
+
+
+def start_oauth_flow(oauth_client: OAuthClient) -> tuple[str, str]:
+    """Start OAuth flow with local callback server.
+
+    Args:
+        oauth_client: OAuth client instance
+
+    Returns:
+        Tuple of (authorization_code, state)
+
+    Raises:
+        RuntimeError: If OAuth flow fails
+    """
+    # Reset class variables
+    OAuthCallbackHandler.authorization_code = None
+    OAuthCallbackHandler.state = None
+    OAuthCallbackHandler.error = None
+
+    # Get authorization URL
+    auth_url, expected_state = oauth_client.get_authorization_url()
+
+    # Extract port from redirect URI
+    redirect_uri = oauth_client.config.redirect_uri
+    parsed_redirect = urlparse(redirect_uri)
+    port = parsed_redirect.port or 8080
+
+    # Start local server on configured port
+    server = HTTPServer(("localhost", port), OAuthCallbackHandler)
+
+    console.print("[cyan]Opening browser for authorization...[/cyan]")
+    console.print(f"[dim]If browser doesn't open, visit: {auth_url}[/dim]\n")
+
+    # Open browser
+    webbrowser.open(auth_url)
+
+    # Wait for callback
+    console.print("[cyan]Waiting for authorization...[/cyan]")
+
+    # Handle one request (the callback)
+    server.handle_request()
+
+    # Check results
+    if OAuthCallbackHandler.error:
+        raise RuntimeError(f"OAuth error: {OAuthCallbackHandler.error}")
+
+    if not OAuthCallbackHandler.authorization_code:
+        raise RuntimeError("No authorization code received")
+
+    if not OAuthCallbackHandler.state:
+        raise RuntimeError("No state received")
+
+    return OAuthCallbackHandler.authorization_code, OAuthCallbackHandler.state
+
+
+def require_auth(f):
+    """Decorator to ensure user is authenticated."""
+
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        ctx = click.get_current_context()
+        app_ctx = ctx.obj
+
+        token_data = app_ctx.token_manager.load_token()
+        if not token_data:
+            console.print(
+                "[red]Error:[/red] Not authenticated. Run 'tibber-explorer auth login' first."
+            )
+            raise click.Abort()
+
+        return f(*args, **kwargs)
+
+    return wrapper
+
+
+# ============================================================================
+# Error Handling and Validation
+# ============================================================================
+
+
+class ValidationError(Exception):
+    """Exception raised when validation fails."""
+
+    pass
+
+
+def handle_cli_errors(error_msg_prefix: str = "", hints: dict | None = None):
+    """Decorator to handle CLI errors consistently.
+
+    Args:
+        error_msg_prefix: Prefix for error messages
+        hints: Dict mapping exception types to hint messages
+
+    Returns:
+        Decorated function with error handling
+    """
+    if hints is None:
+        hints = {}
+
+    def decorator(f):
+        @wraps(f)
+        def wrapper(*args, **kwargs):
+            try:
+                return f(*args, **kwargs)
+            except Exception as e:
+                # Import formatter here to avoid circular imports
+                from tibber_explorer.cli_formatting import formatter
+
+                # Build error message
+                if error_msg_prefix:
+                    error_msg = f"{error_msg_prefix}: {e}"
+                else:
+                    error_msg = str(e)
+
+                # Check for exception-specific hints
+                hint = None
+                for exc_type, exc_hint in hints.items():
+                    if isinstance(e, exc_type):
+                        hint = exc_hint
+                        break
+
+                # Display error with formatter
+                formatter.error(error_msg, hint=hint)
+
+                # Abort CLI
+                raise click.Abort()
+
+        return wrapper
+
+    return decorator
+
+
+def validate_authentication(token_manager) -> None:
+    """Validate that user is authenticated.
+
+    Args:
+        token_manager: TokenManager instance
+
+    Raises:
+        ValidationError: If not authenticated or token is invalid
+    """
+    token_data = token_manager.load_token()
+
+    if not token_data:
+        raise ValidationError(
+            "Not authenticated. Run 'tibber-explorer auth login' to authenticate."
+        )
+
+    if token_manager.is_token_expired(token_data):
+        raise ValidationError(
+            "Token expired or invalid. Run 'tibber-explorer auth login' to re-authenticate."
+        )
+
+
+def validate_home_exists(api_client, home_id: str):
+    """Validate that a home exists and return it.
+
+    Args:
+        api_client: TibberAPIClient instance
+        home_id: Home ID to validate
+
+    Returns:
+        Home object
+
+    Raises:
+        ValidationError: If home not found
+    """
+    homes = api_client.get_homes()
+
+    if not homes:
+        raise ValidationError("No homes found. Make sure you have access to at least one home.")
+
+    for home in homes:
+        if home.id == home_id:
+            return home
+
+    # Home not found - provide helpful error
+    raise ValidationError(
+        f"Home not found: {home_id}. Run 'tibber-explorer homes list' to see available homes."
+    )
+
+
+def validate_device_exists(api_client, home_id: str, device_id: str):
+    """Validate that a device exists and return it.
+
+    Args:
+        api_client: TibberAPIClient instance
+        home_id: Home ID containing the device
+        device_id: Device ID to validate
+
+    Returns:
+        Device object
+
+    Raises:
+        ValidationError: If device not found or API error occurs
+    """
+    try:
+        device = api_client.get_device(home_id, device_id)
+
+        if not device:
+            raise ValidationError(
+                f"Device not found: {device_id}. "
+                f"Run 'tibber-explorer devices list {home_id}' to see available devices."
+            )
+
+        return device
+
+    except Exception as e:
+        # Catch API errors and convert to ValidationError
+        if isinstance(e, ValidationError):
+            raise
+        raise ValidationError(f"Failed to fetch device: {e}")
