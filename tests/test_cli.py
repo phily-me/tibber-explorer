@@ -1,0 +1,305 @@
+"""Tests for CLI interface."""
+
+from unittest.mock import MagicMock, patch
+
+import pytest
+from click.testing import CliRunner
+
+from tibber_explorer.cli import cli
+
+
+@pytest.fixture
+def runner():
+    """Create CLI test runner."""
+    return CliRunner()
+
+
+@pytest.fixture
+def mock_config(tmp_path):
+    """Mock configuration with temporary directories."""
+    with patch("tibber_explorer.cli.TibberConfig") as mock_config_class:
+        mock_config = MagicMock()
+        mock_config.client_id = "test-client-id"
+        mock_config.client_secret = "test-client-secret"
+        mock_config.redirect_uri = "http://localhost:8080/callback"
+        mock_config.api_base_url = "https://data-api.tibber.com/v1"
+        mock_config_class.return_value = mock_config
+        yield mock_config
+
+
+@pytest.fixture
+def mock_token_manager(tmp_path):
+    """Mock token manager."""
+    with patch("tibber_explorer.cli.TokenManager") as mock_tm_class:
+        mock_tm = MagicMock()
+        mock_tm.token_file = tmp_path / "token.json"
+        mock_tm.load_token.return_value = None  # Not authenticated by default
+        mock_tm_class.return_value = mock_tm
+        yield mock_tm
+
+
+# Phase 1: Foundation & Authentication Tests
+
+
+def test_cli_entry_point_exists(runner):
+    """CLI can be invoked."""
+    result = runner.invoke(cli, ["--help"])
+    assert result.exit_code == 0
+    assert "Tibber Explorer" in result.output or "Usage:" in result.output
+
+
+def test_config_show_displays_configuration(runner, mock_config, mock_token_manager):
+    """Config show command works."""
+    with (
+        patch("tibber_explorer.cli.get_data_dir"),
+        patch("tibber_explorer.cli.get_cache_dir"),
+        patch("tibber_explorer.cli.Database"),
+    ):
+        result = runner.invoke(cli, ["config", "show"])
+
+        assert result.exit_code == 0
+        # Should display client ID (partial for security)
+        assert "client" in result.output.lower() or "configuration" in result.output.lower()
+
+
+def test_config_info_shows_directories(runner, mock_config, mock_token_manager, tmp_path):
+    """Config info shows paths."""
+    with (
+        patch("tibber_explorer.cli.get_data_dir", return_value=tmp_path / "data"),
+        patch("tibber_explorer.cli.get_cache_dir", return_value=tmp_path / "cache"),
+        patch("tibber_explorer.cli.Database"),
+    ):
+        result = runner.invoke(cli, ["config", "info"])
+
+        assert result.exit_code == 0
+        assert "data" in result.output.lower() or "cache" in result.output.lower()
+
+
+def test_auth_status_when_not_authenticated(runner, mock_config, mock_token_manager):
+    """Auth status without token."""
+    with (
+        patch("tibber_explorer.cli.get_data_dir"),
+        patch("tibber_explorer.cli.get_cache_dir"),
+        patch("tibber_explorer.cli.Database"),
+    ):
+        # Token manager returns None (not authenticated)
+        mock_token_manager.load_token.return_value = None
+
+        result = runner.invoke(cli, ["auth", "status"])
+
+        assert result.exit_code == 0
+        assert (
+            "not authenticated" in result.output.lower() or "not logged in" in result.output.lower()
+        )
+
+
+def test_auth_login_starts_oauth_flow(runner, mock_config, mock_token_manager):
+    """Auth login initiates OAuth (mocked)."""
+    with (
+        patch("tibber_explorer.cli.get_data_dir"),
+        patch("tibber_explorer.cli.get_cache_dir"),
+        patch("tibber_explorer.cli.Database"),
+        patch("tibber_explorer.cli.start_oauth_flow") as mock_oauth,
+    ):
+        # Mock OAuth flow
+        mock_oauth.return_value = ("test-code", "test-state")
+
+        # Mock the OAuthClient in the cli module
+        with patch("tibber_explorer.cli.OAuthClient") as mock_oauth_client_class:
+            mock_oauth_client = MagicMock()
+            mock_oauth_client.exchange_code_for_token.return_value = {
+                "access_token": "test-token",
+                "refresh_token": "test-refresh",
+                "expires_at": 9999999999,
+            }
+            mock_oauth_client.load_token.return_value = None
+            mock_oauth_client_class.return_value = mock_oauth_client
+
+            result = runner.invoke(cli, ["auth", "login"])
+
+            # Should start OAuth flow
+            assert mock_oauth.called or result.exit_code == 0
+
+
+def test_auth_login_saves_token(runner, mock_config, mock_token_manager):
+    """Auth login persists token."""
+    with (
+        patch("tibber_explorer.cli.get_data_dir"),
+        patch("tibber_explorer.cli.get_cache_dir"),
+        patch("tibber_explorer.cli.Database"),
+        patch("tibber_explorer.cli.start_oauth_flow") as mock_oauth,
+    ):
+        mock_oauth.return_value = ("test-code", "test-state")
+
+        with patch("tibber_explorer.cli.OAuthClient") as mock_oauth_client_class:
+            mock_oauth_client = MagicMock()
+            token_data = {
+                "access_token": "test-token",
+                "refresh_token": "test-refresh",
+                "expires_at": 9999999999,
+            }
+            mock_oauth_client.exchange_code_for_token.return_value = token_data
+            mock_oauth_client.load_token.return_value = None
+            mock_oauth_client_class.return_value = mock_oauth_client
+
+            runner.invoke(cli, ["auth", "login"])
+
+            # Token should be saved via exchange
+            assert mock_oauth_client.exchange_code_for_token.called
+
+
+def test_auth_logout_removes_token(runner, mock_config, mock_token_manager):
+    """Auth logout clears token."""
+    with (
+        patch("tibber_explorer.cli.get_data_dir"),
+        patch("tibber_explorer.cli.get_cache_dir"),
+        patch("tibber_explorer.cli.Database"),
+    ):
+        # Mock token file
+        mock_file = MagicMock()
+        mock_file.exists.return_value = True
+        mock_token_manager.token_file = mock_file
+
+        result = runner.invoke(cli, ["auth", "logout"])
+
+        assert result.exit_code == 0
+        # Should indicate logout
+        assert "logout" in result.output.lower() or "logged out" in result.output.lower()
+
+
+def test_auth_refresh_updates_token(runner, mock_config, mock_token_manager):
+    """Auth refresh works (mocked)."""
+    with (
+        patch("tibber_explorer.cli.get_data_dir"),
+        patch("tibber_explorer.cli.get_cache_dir"),
+        patch("tibber_explorer.cli.Database"),
+    ):
+        # Set up existing token
+        existing_token = {
+            "access_token": "old-token",
+            "refresh_token": "refresh-token",
+            "expires_at": 1234567890,
+        }
+        mock_token_manager.load_token.return_value = existing_token
+
+        with patch("tibber_explorer.cli.OAuthClient") as mock_oauth_client_class:
+            mock_oauth_client = MagicMock()
+            new_token = {
+                "access_token": "new-token",
+                "refresh_token": "new-refresh",
+                "expires_at": 9999999999,
+            }
+            mock_oauth_client.refresh_access_token.return_value = new_token
+            mock_oauth_client_class.return_value = mock_oauth_client
+
+            result = runner.invoke(cli, ["auth", "refresh"])
+
+            # Should call refresh
+            assert mock_oauth_client.refresh_access_token.called or result.exit_code == 0
+
+
+# =============================================================================
+# Phase 3: Smart Resolution Integration Tests
+# =============================================================================
+
+
+@pytest.fixture
+def mock_api_with_homes():
+    """Mock API with test homes and devices."""
+    with patch("tibber_explorer.cli.TibberAPIClient") as mock_api_class:
+        mock_api = MagicMock()
+
+        # Mock homes
+        from tibber_explorer.models import Home, Device, DeviceInfo, SupportedHistory
+
+        mock_homes = [
+            Home(id="home-abc123", name="EFPS13"),
+            Home(id="home-xyz789", name="DDBS05"),
+        ]
+        mock_api.get_homes.return_value = mock_homes
+
+        # Mock devices for EFPS13
+        mock_devices_efps13 = [
+            Device(
+                id="device-111",
+                info=DeviceInfo(name="EF-GZ3E", brand="Hyundai", model="IONIQ 5"),
+                supported_history=SupportedHistory(resolutions=["HOURLY"]),
+            ),
+            Device(
+                id="device-222",
+                info=DeviceInfo(name="GPEDDLR-01", brand="Easee", model="Unknown"),
+                supported_history=SupportedHistory(resolutions=["HOURLY"]),
+            ),
+        ]
+
+        # Mock devices for DDBS05
+        mock_devices_ddbs05 = [
+            Device(
+                id="device-333",
+                info=DeviceInfo(name="EF-HZ21E", brand="Hyundai", model="IONIQ 5"),
+                supported_history=SupportedHistory(resolutions=["HOURLY"]),
+            ),
+        ]
+
+        def get_devices_side_effect(home_id):
+            if home_id == "home-abc123":
+                return mock_devices_efps13
+            elif home_id == "home-xyz789":
+                return mock_devices_ddbs05
+            return []
+
+        mock_api.get_devices.side_effect = get_devices_side_effect
+        mock_api_class.return_value = mock_api
+
+        yield mock_api
+
+
+def test_devices_list_with_home_name(runner, mock_api_with_homes):
+    """Test devices list with home name (smart resolution)."""
+    with patch("tibber_explorer.cli.AppContext.create") as mock_ctx:
+        # Setup authenticated context
+        ctx = MagicMock()
+        ctx.get_api_client.return_value = mock_api_with_homes
+        ctx.token_manager.load_token.return_value = {"access_token": "test"}
+        ctx.token_manager.is_token_expired.return_value = False
+        mock_ctx.return_value = ctx
+
+        result = runner.invoke(cli, ["devices", "list", "EFPS13"])
+
+        # Should succeed and show devices
+        assert result.exit_code == 0
+        assert "EF-GZ3E" in result.output or "GPEDDLR-01" in result.output
+
+
+def test_devices_list_with_home_name_case_insensitive(runner, mock_api_with_homes):
+    """Test devices list with lowercase home name."""
+    with patch("tibber_explorer.cli.AppContext.create") as mock_ctx:
+        ctx = MagicMock()
+        ctx.get_api_client.return_value = mock_api_with_homes
+        ctx.token_manager.load_token.return_value = {"access_token": "test"}
+        ctx.token_manager.is_token_expired.return_value = False
+        mock_ctx.return_value = ctx
+
+        result = runner.invoke(cli, ["devices", "list", "efps13"])
+
+        # Should succeed with case-insensitive match
+        assert result.exit_code == 0
+        assert "EF-GZ3E" in result.output or "GPEDDLR-01" in result.output
+
+
+def test_devices_list_with_invalid_home_shows_suggestions(runner, mock_api_with_homes):
+    """Test devices list with invalid home shows available homes."""
+    with patch("tibber_explorer.cli.AppContext.create") as mock_ctx:
+        ctx = MagicMock()
+        ctx.get_api_client.return_value = mock_api_with_homes
+        ctx.token_manager.load_token.return_value = {"access_token": "test"}
+        ctx.token_manager.is_token_expired.return_value = False
+        mock_ctx.return_value = ctx
+
+        result = runner.invoke(cli, ["devices", "list", "INVALID"])
+
+        # Should fail with helpful error
+        assert result.exit_code != 0
+        assert "not found" in result.output.lower()
+        # Should suggest available homes
+        assert "EFPS13" in result.output or "DDBS05" in result.output

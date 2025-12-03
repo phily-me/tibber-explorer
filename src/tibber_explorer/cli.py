@@ -1,0 +1,787 @@
+"""Command-line interface for Tibber Explorer."""
+
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+import click
+from rich.table import Table
+
+from tibber_explorer.auth import OAuthClient, TokenManager
+from tibber_explorer.cli_utils import console, start_oauth_flow, resolve_home, ValidationError
+from tibber_explorer.client import TibberAPIClient
+from tibber_explorer.config import TibberConfig, get_cache_dir, get_data_dir
+from tibber_explorer.persistence import Database
+
+# Initialize console
+# Note: console is imported from cli_utils but we ensure it's available
+
+
+@dataclass
+class AppContext:
+    """Shared application context."""
+
+    config: TibberConfig
+    token_manager: TokenManager
+    oauth_client: OAuthClient
+    api_client: TibberAPIClient | None
+    database: Database
+    data_dir: Path
+    cache_dir: Path
+
+    @classmethod
+    def create(cls) -> "AppContext":
+        """Initialize context with lazy loading."""
+        config = TibberConfig()
+        data_dir = get_data_dir()
+        cache_dir = get_cache_dir()
+
+        token_file = cache_dir / "token.json"
+        token_manager = TokenManager(token_file)
+        oauth_client = OAuthClient(config, token_manager)
+
+        db_path = data_dir / "tibber.db"
+        database = Database(db_path)
+        database.initialize()
+
+        # API client is None until token is available
+        api_client = None
+
+        return cls(
+            config=config,
+            token_manager=token_manager,
+            oauth_client=oauth_client,
+            api_client=api_client,
+            database=database,
+            data_dir=data_dir,
+            cache_dir=cache_dir,
+        )
+
+    def get_api_client(self) -> TibberAPIClient:
+        """Get or create API client (requires valid token)."""
+        if self.api_client is None:
+            self.api_client = TibberAPIClient(self.oauth_client)
+        return self.api_client
+
+
+@click.group()
+@click.pass_context
+def cli(ctx):
+    """Tibber Explorer - CLI for Tibber Data API.
+
+    Manage your Tibber devices, monitor energy consumption, and visualize data.
+    """
+    ctx.obj = AppContext.create()
+
+
+# ============================================================================
+# CONFIG COMMANDS
+# ============================================================================
+
+
+@cli.group()
+def config():
+    """Configuration commands."""
+    pass
+
+
+@config.command("show")
+@click.pass_obj
+def config_show(ctx: AppContext):
+    """Show current configuration."""
+    table = Table(title="Configuration")
+    table.add_column("Setting", style="cyan")
+    table.add_column("Value", style="green")
+
+    # Show partial client ID for security
+    client_id_display = (
+        ctx.config.client_id[:10] + "..."
+        if len(ctx.config.client_id) > 10
+        else ctx.config.client_id
+    )
+    table.add_row("Client ID", client_id_display)
+    table.add_row("Redirect URI", ctx.config.redirect_uri)
+    table.add_row("API Base URL", ctx.config.api_base_url)
+
+    console.print(table)
+
+
+@config.command("info")
+@click.pass_obj
+def config_info(ctx: AppContext):
+    """Show system information."""
+    table = Table(title="System Information")
+    table.add_column("Item", style="cyan")
+    table.add_column("Path", style="green")
+
+    table.add_row("Data Directory", str(ctx.data_dir))
+    table.add_row("Cache Directory", str(ctx.cache_dir))
+    table.add_row("Database", str(ctx.data_dir / "tibber.db"))
+    table.add_row("Token File", str(ctx.cache_dir / "token.json"))
+
+    console.print(table)
+
+
+# ============================================================================
+# AUTH COMMANDS
+# ============================================================================
+
+
+@cli.group()
+def auth():
+    """Authentication commands."""
+    pass
+
+
+@auth.command("login")
+@click.pass_obj
+def auth_login(ctx: AppContext):
+    """Authenticate with Tibber API."""
+    # Check if already authenticated
+    token_data = ctx.token_manager.load_token()
+    if token_data and not ctx.token_manager.is_token_expired(token_data):
+        console.print("[yellow]Already authenticated[/yellow]")
+        if not click.confirm("Re-authenticate?"):
+            return
+
+    try:
+        # Start OAuth flow
+        code, state = start_oauth_flow(ctx.oauth_client)
+
+        # Exchange for token
+        token_data = ctx.oauth_client.exchange_code_for_token(code, state)
+
+        console.print("[green]✓ Authentication successful![/green]")
+    except Exception as e:
+        console.print(f"[red]✗ Authentication failed: {e}[/red]")
+        raise click.Abort()
+
+
+@auth.command("status")
+@click.pass_obj
+def auth_status(ctx: AppContext):
+    """Show authentication status."""
+    token_data = ctx.token_manager.load_token()
+
+    if not token_data:
+        console.print("[red]Not authenticated[/red]")
+        console.print("Run 'tibber-explorer auth login' to authenticate")
+        return
+
+    expired = ctx.token_manager.is_token_expired(token_data)
+    expires_at = datetime.fromtimestamp(token_data["expires_at"])
+
+    status = "[red]Expired[/red]" if expired else "[green]Valid[/green]"
+    console.print(f"Status: {status}")
+    console.print(f"Expires: {expires_at}")
+
+    if expired:
+        console.print(
+            "\n[yellow]Token expired. It will be automatically refreshed on next API call.[/yellow]"
+        )
+
+
+@auth.command("logout")
+@click.pass_obj
+def auth_logout(ctx: AppContext):
+    """Remove authentication token."""
+    if ctx.token_manager.token_file.exists():
+        ctx.token_manager.token_file.unlink()
+        console.print("[green]✓ Logged out successfully[/green]")
+    else:
+        console.print("[yellow]Not logged in[/yellow]")
+
+
+@auth.command("refresh")
+@click.pass_obj
+def auth_refresh(ctx: AppContext):
+    """Force token refresh."""
+    token_data = ctx.token_manager.load_token()
+
+    if not token_data:
+        console.print("[red]Not authenticated[/red]")
+        raise click.Abort()
+
+    try:
+        refresh_token = token_data.get("refresh_token")
+        if not refresh_token:
+            console.print("[red]No refresh token available[/red]")
+            raise click.Abort()
+
+        ctx.oauth_client.refresh_access_token(refresh_token)
+        console.print("[green]✓ Token refreshed successfully[/green]")
+    except Exception as e:
+        console.print(f"[red]✗ Refresh failed: {e}[/red]")
+        console.print("[yellow]Try logging in again with 'tibber-explorer auth login'[/yellow]")
+        raise click.Abort()
+
+
+# ============================================================================
+# HOMES COMMANDS
+# ============================================================================
+
+
+@cli.group()
+def homes():
+    """Home management commands."""
+    pass
+
+
+@homes.command("list")
+@click.pass_obj
+def homes_list(ctx: AppContext):
+    """List all Tibber homes."""
+    try:
+        api = ctx.get_api_client()
+        homes = api.get_homes()
+
+        if not homes:
+            console.print("[yellow]No homes found[/yellow]")
+            return
+
+        table = Table(title=f"Tibber Homes ({len(homes)})")
+        table.add_column("Name", style="cyan")
+        table.add_column("ID", style="dim")
+
+        for home in homes:
+            table.add_row(home.name, home.id)
+
+        console.print(table)
+
+    except Exception as e:
+        console.print(f"[red]✗ Error fetching homes: {e}[/red]")
+        raise click.Abort()
+
+
+# ============================================================================
+# DEVICES COMMANDS
+# ============================================================================
+
+
+@cli.group()
+def devices():
+    """Device management commands."""
+    pass
+
+
+@devices.command("list")
+@click.argument("home_id", required=False)
+@click.option("--all", "-a", is_flag=True, help="Show devices from all homes")
+@click.option("--full-id", "-f", is_flag=True, help="Display full device IDs (one per line)")
+@click.pass_obj
+def devices_list(ctx: AppContext, home_id: str | None, all: bool, full_id: bool):
+    """List devices for a specific home or all homes.
+
+    HOME_ID: The ID of the home (use 'homes list' to get IDs)
+    """
+    try:
+        api = ctx.get_api_client()
+
+        if all:
+            # Fetch devices from all homes
+            homes = api.get_homes()
+
+            if not homes:
+                console.print("[yellow]No homes found[/yellow]")
+                return
+
+            all_devices = []
+            for home in homes:
+                devices = api.get_devices(home.id)
+                for device in devices:
+                    all_devices.append((home, device))
+
+            if not all_devices:
+                console.print("[yellow]No devices found across all homes[/yellow]")
+                return
+
+            if full_id:
+                # Display with full IDs, one per line
+                console.print(f"[bold]All Devices ({len(all_devices)})[/bold]\n")
+                for home, device in all_devices:
+                    console.print(f"[yellow]{home.name}[/yellow] / [cyan]{device.name}[/cyan]")
+                    console.print(f"  Brand: {device.brand}, Model: {device.model}")
+                    console.print(f"  ID: [dim]{device.id}[/dim]\n")
+            else:
+                table = Table(title=f"All Devices ({len(all_devices)})", expand=True)
+                table.add_column("Home", style="yellow", min_width=10)
+                table.add_column("Name", style="cyan", min_width=12)
+                table.add_column("Brand", style="green", min_width=8)
+                table.add_column("Model", style="green", min_width=8)
+                table.add_column("ID", style="dim")
+
+                for home, device in all_devices:
+                    table.add_row(home.name, device.name, device.brand, device.model, device.id)
+
+                console.print(table)
+
+        else:
+            # Single home mode
+            if not home_id:
+                console.print("[red]✗ HOME_ID required (or use --all flag)[/red]")
+                console.print("[yellow]Usage: tibber-explorer devices list <HOME_ID>[/yellow]")
+                console.print("[yellow]   or: tibber-explorer devices list --all[/yellow]")
+                raise click.Abort()
+
+            # Resolve home by name or ID (smart resolution)
+            try:
+                home = resolve_home(home_id, api)
+            except ValidationError as e:
+                console.print(f"[red]✗ {e}[/red]")
+                raise click.Abort()
+
+            devices = api.get_devices(home.id)
+
+            if not devices:
+                console.print(f"[yellow]No devices found for home: {home.name}[/yellow]")
+                return
+
+            if full_id:
+                # Display with full IDs, one per line
+                console.print(f"[bold]Devices for {home.name} ({len(devices)})[/bold]\n")
+                for device in devices:
+                    console.print(f"[cyan]{device.name}[/cyan]")
+                    console.print(f"  Brand: {device.brand}, Model: {device.model}")
+                    console.print(f"  ID: [dim]{device.id}[/dim]\n")
+            else:
+                table = Table(title=f"Devices for {home.name} ({len(devices)})", expand=True)
+                table.add_column("Name", style="cyan", min_width=12)
+                table.add_column("Brand", style="green", min_width=8)
+                table.add_column("Model", style="green", min_width=8)
+                table.add_column("ID", style="dim")
+
+                for device in devices:
+                    table.add_row(device.name, device.brand, device.model, device.id)
+
+                console.print(table)
+
+    except Exception as e:
+        console.print(f"[red]✗ Error fetching devices: {e}[/red]")
+        raise click.Abort()
+
+
+# ============================================================================
+# DATA COMMANDS
+# ============================================================================
+
+
+@cli.group()
+def data():
+    """Historical data commands."""
+    pass
+
+
+@data.command("export")
+@click.argument("device_id")
+@click.option("--home-id", "-h", required=True, help="Home ID containing the device")
+@click.option(
+    "--format", "-f", type=click.Choice(["csv", "json"]), default="csv", help="Export format"
+)
+@click.option(
+    "--output", "-o", type=click.Path(), help="Output file path (default: device_<id>.<format>)"
+)
+@click.option("--start", "-s", type=click.DateTime(), help="Start time (ISO format)")
+@click.option("--end", "-e", type=click.DateTime(), help="End time (ISO format)")
+@click.pass_obj
+def data_export(
+    ctx: AppContext,
+    device_id: str,
+    home_id: str,
+    format: str,
+    output: str | None,
+    start: datetime | None,
+    end: datetime | None,
+):
+    """Export device measurements to CSV or JSON.
+
+    DEVICE_ID: The ID of the device to export
+    """
+    from tibber_explorer.visualization import MeasurementExporter
+
+    try:
+        # Get device info
+        api = ctx.get_api_client()
+        device = api.get_device(home_id, device_id)
+
+        if not device:
+            console.print(f"[red]✗ Device not found: {device_id}[/red]")
+            raise click.Abort()
+
+        # Fetch measurements from database
+        measurements = ctx.database.get_measurements(
+            device_id=device_id,
+            start_time=start,
+            end_time=end,
+        )
+
+        if not measurements:
+            console.print(f"[yellow]No measurements found for device: {device.name}[/yellow]")
+            return
+
+        # Determine output path
+        if not output:
+            output = f"device_{device_id[:8]}.{format}"
+
+        output_path = Path(output)
+
+        # Export data
+        exporter = MeasurementExporter()
+
+        if format == "csv":
+            exporter.export_to_csv_file(measurements, device, output_path)
+        else:  # json
+            exporter.export_to_json_file(measurements, device, output_path)
+
+        console.print(
+            f"[green]✓ Exported {len(measurements)} measurements to {output_path}[/green]"
+        )
+
+    except Exception as e:
+        console.print(f"[red]✗ Error exporting data: {e}[/red]")
+        raise click.Abort()
+
+
+# ============================================================================
+# MONITOR COMMANDS
+# ============================================================================
+
+
+@cli.group()
+def monitor():
+    """Device monitoring commands."""
+    pass
+
+
+@monitor.command("start")
+@click.argument("home_id")
+@click.option("--device-id", "-d", help="Monitor specific device (default: all devices)")
+@click.option(
+    "--min-interval", type=int, default=60, help="Minimum poll interval in seconds (default: 60)"
+)
+@click.option(
+    "--max-interval",
+    type=int,
+    default=3600,
+    help="Maximum poll interval in seconds (default: 3600)",
+)
+@click.option("--verbose", "-v", is_flag=True, help="Show detailed logging")
+@click.pass_obj
+def monitor_start(
+    ctx: AppContext,
+    home_id: str,
+    device_id: str | None,
+    min_interval: int,
+    max_interval: int,
+    verbose: bool,
+):
+    """Start real-time monitoring of devices.
+
+    HOME_ID: The ID of the home to monitor
+    """
+    import logging
+    import signal
+
+    from tibber_explorer.monitoring import DeviceMonitor, MonitorConfig
+
+    # Configure logging
+    log_level = logging.INFO if verbose else logging.WARNING
+    logging.basicConfig(
+        level=log_level,
+        format="%(asctime)s - %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+    try:
+        # Get devices to monitor
+        api = ctx.get_api_client()
+
+        if device_id:
+            # Monitor single device
+            device = api.get_device(home_id, device_id)
+            if not device:
+                console.print(f"[red]✗ Device not found: {device_id}[/red]")
+                raise click.Abort()
+            devices = [device]
+        else:
+            # Monitor all devices in home
+            devices = api.get_devices(home_id)
+
+            if not devices:
+                console.print(f"[yellow]No devices found in home: {home_id}[/yellow]")
+                return
+
+        # Save devices to database
+        home = api.get_homes()
+        home_obj = next((h for h in home if h.id == home_id), None)
+        if home_obj:
+            ctx.database.save_home(home_obj)
+
+        for device in devices:
+            ctx.database.save_device(home_id, device)
+
+        # Create monitor
+        config = MonitorConfig(
+            min_poll_interval=min_interval,
+            max_poll_interval=max_interval,
+        )
+        monitor = DeviceMonitor(api, ctx.database, config)
+
+        # Setup graceful shutdown
+        def signal_handler(sig, frame):
+            console.print("\n[yellow]Stopping monitor...[/yellow]")
+            monitor.stop()
+
+        signal.signal(signal.SIGINT, signal_handler)
+
+        # Start monitoring
+        console.print(f"[green]✓ Starting monitoring for {len(devices)} device(s)[/green]")
+        console.print(f"[dim]Min interval: {min_interval}s, Max interval: {max_interval}s[/dim]")
+        console.print("[dim]Press Ctrl+C to stop[/dim]\n")
+
+        for device in devices:
+            console.print(f"  - {device.name} ({device.id})")
+
+        console.print()
+
+        # Run monitor loop
+        monitor.monitor_devices(home_id, devices)
+
+        console.print("[green]✓ Monitoring stopped[/green]")
+
+    except Exception as e:
+        console.print(f"[red]✗ Error starting monitor: {e}[/red]")
+        raise click.Abort()
+
+
+# ============================================================================
+# VIZ COMMANDS
+# ============================================================================
+
+
+@cli.group()
+def viz():
+    """Visualization commands."""
+    pass
+
+
+@viz.command("plot")
+@click.argument("device_id")
+@click.argument("metric")
+@click.option("--home-id", "-h", required=True, help="Home ID containing the device")
+@click.option(
+    "--output",
+    "-o",
+    type=click.Path(),
+    help="Output HTML file (default: plot_<device>_<metric>.html)",
+)
+@click.option("--start", "-s", type=click.DateTime(), help="Start time (ISO format)")
+@click.option("--end", "-e", type=click.DateTime(), help="End time (ISO format)")
+@click.pass_obj
+def viz_plot(
+    ctx: AppContext,
+    device_id: str,
+    metric: str,
+    home_id: str,
+    output: str | None,
+    start: datetime | None,
+    end: datetime | None,
+):
+    """Create time-series plot for a device metric.
+
+    DEVICE_ID: The ID of the device
+    METRIC: The metric to plot (e.g., temperature, humidity)
+    """
+    from tibber_explorer.visualization import Visualizer
+
+    try:
+        # Get device info
+        api = ctx.get_api_client()
+        device = api.get_device(home_id, device_id)
+
+        if not device:
+            console.print(f"[red]✗ Device not found: {device_id}[/red]")
+            raise click.Abort()
+
+        # Fetch measurements from database
+        measurements = ctx.database.get_measurements(
+            device_id=device_id,
+            start_time=start,
+            end_time=end,
+        )
+
+        if not measurements:
+            console.print(f"[yellow]No measurements found for device: {device.name}[/yellow]")
+            return
+
+        # Check if metric exists
+        has_metric = any(metric in m.values for m in measurements)
+        if not has_metric:
+            console.print(f"[yellow]Metric '{metric}' not found in measurements[/yellow]")
+            console.print("\n[dim]Available metrics:[/dim]")
+            all_metrics = set()
+            for m in measurements:
+                all_metrics.update(m.values.keys())
+            for m in sorted(all_metrics):
+                console.print(f"  - {m}")
+            return
+
+        # Determine output path
+        if not output:
+            output = f"plot_{device_id[:8]}_{metric}.html"
+
+        output_path = Path(output)
+
+        # Create visualization
+        visualizer = Visualizer()
+        fig = visualizer.create_time_series_plot(measurements, device, metric)
+        visualizer.save_plot(fig, output_path)
+
+        console.print(f"[green]✓ Plot saved to {output_path}[/green]")
+        console.print("[dim]Open the file in a browser to view the interactive plot[/dim]")
+
+    except Exception as e:
+        console.print(f"[red]✗ Error creating plot: {e}[/red]")
+        raise click.Abort()
+
+
+@viz.command("multi")
+@click.argument("device_id")
+@click.option("--home-id", "-h", required=True, help="Home ID containing the device")
+@click.option("--metrics", "-m", required=True, help="Comma-separated list of metrics to plot")
+@click.option(
+    "--output", "-o", type=click.Path(), help="Output HTML file (default: plot_<device>_multi.html)"
+)
+@click.option("--start", "-s", type=click.DateTime(), help="Start time (ISO format)")
+@click.option("--end", "-e", type=click.DateTime(), help="End time (ISO format)")
+@click.pass_obj
+def viz_multi(
+    ctx: AppContext,
+    device_id: str,
+    home_id: str,
+    metrics: str,
+    output: str | None,
+    start: datetime | None,
+    end: datetime | None,
+):
+    """Create multi-metric plot for a device.
+
+    DEVICE_ID: The ID of the device
+    """
+    from tibber_explorer.visualization import Visualizer
+
+    try:
+        # Parse metrics
+        metric_list = [m.strip() for m in metrics.split(",")]
+
+        # Get device info
+        api = ctx.get_api_client()
+        device = api.get_device(home_id, device_id)
+
+        if not device:
+            console.print(f"[red]✗ Device not found: {device_id}[/red]")
+            raise click.Abort()
+
+        # Fetch measurements from database
+        measurements = ctx.database.get_measurements(
+            device_id=device_id,
+            start_time=start,
+            end_time=end,
+        )
+
+        if not measurements:
+            console.print(f"[yellow]No measurements found for device: {device.name}[/yellow]")
+            return
+
+        # Determine output path
+        if not output:
+            output = f"plot_{device_id[:8]}_multi.html"
+
+        output_path = Path(output)
+
+        # Create visualization
+        visualizer = Visualizer()
+        fig = visualizer.create_multi_metric_plot(measurements, device, metric_list)
+        visualizer.save_plot(fig, output_path)
+
+        console.print(f"[green]✓ Multi-metric plot saved to {output_path}[/green]")
+        console.print("[dim]Open the file in a browser to view the interactive plot[/dim]")
+
+    except Exception as e:
+        console.print(f"[red]✗ Error creating plot: {e}[/red]")
+        raise click.Abort()
+
+
+@viz.command("stats")
+@click.argument("device_id")
+@click.option("--home-id", "-h", required=True, help="Home ID containing the device")
+@click.option("--start", "-s", type=click.DateTime(), help="Start time (ISO format)")
+@click.option("--end", "-e", type=click.DateTime(), help="End time (ISO format)")
+@click.pass_obj
+def viz_stats(
+    ctx: AppContext,
+    device_id: str,
+    home_id: str,
+    start: datetime | None,
+    end: datetime | None,
+):
+    """Show statistics for device measurements.
+
+    DEVICE_ID: The ID of the device
+    """
+    from tibber_explorer.visualization import calculate_statistics
+
+    try:
+        # Get device info
+        api = ctx.get_api_client()
+        device = api.get_device(home_id, device_id)
+
+        if not device:
+            console.print(f"[red]✗ Device not found: {device_id}[/red]")
+            raise click.Abort()
+
+        # Fetch measurements from database
+        measurements = ctx.database.get_measurements(
+            device_id=device_id,
+            start_time=start,
+            end_time=end,
+        )
+
+        if not measurements:
+            console.print(f"[yellow]No measurements found for device: {device.name}[/yellow]")
+            return
+
+        # Get all available metrics
+        all_metrics = set()
+        for m in measurements:
+            all_metrics.update(m.values.keys())
+
+        # Calculate statistics for each metric
+        table = Table(title=f"Statistics - {device.name}")
+        table.add_column("Metric", style="cyan")
+        table.add_column("Count", style="green")
+        table.add_column("Min", style="yellow")
+        table.add_column("Max", style="yellow")
+        table.add_column("Avg", style="blue")
+        table.add_column("Median", style="magenta")
+
+        for metric in sorted(all_metrics):
+            stats = calculate_statistics(measurements, metric)
+            if stats:
+                table.add_row(
+                    stats.metric_name,
+                    str(stats.count),
+                    f"{stats.min_value:.2f}",
+                    f"{stats.max_value:.2f}",
+                    f"{stats.avg_value:.2f}",
+                    f"{stats.median_value:.2f}",
+                )
+
+        console.print(table)
+
+    except Exception as e:
+        console.print(f"[red]✗ Error calculating statistics: {e}[/red]")
+        raise click.Abort()
+
+
+if __name__ == "__main__":
+    cli()
