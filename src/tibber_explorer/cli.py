@@ -511,7 +511,7 @@ def monitor():
 
 @monitor.command("start")
 @click.argument("home_id")
-@click.option("--device-id", "-d", help="Monitor specific device (default: all devices)")
+@click.option("--device-id", "-d", help="Monitor specific device by name, ID, or ID prefix (default: all devices)")
 @click.option(
     "--min-interval", type=int, default=60, help="Minimum poll interval in seconds (default: 60)"
 )
@@ -533,11 +533,12 @@ def monitor_start(
 ):
     """Start real-time monitoring of devices.
 
-    HOME_ID: The ID of the home to monitor
+    HOME_ID: Home name, ID, or ID prefix
     """
     import logging
     import signal
 
+    from tibber_explorer.cli_formatting import formatter
     from tibber_explorer.monitoring import DeviceMonitor, MonitorConfig
 
     # Configure logging
@@ -549,32 +550,40 @@ def monitor_start(
     )
 
     try:
-        # Get devices to monitor
+        # Smart resolution for home and device
         api = ctx.get_api_client()
 
+        # Resolve home by name or ID
+        try:
+            home = resolve_home(home_id, api)
+        except ValidationError as e:
+            formatter.error(str(e))
+            raise click.Abort()
+
         if device_id:
-            # Monitor single device
-            device = api.get_device(home_id, device_id)
-            if not device:
-                console.print(f"[red]✗ Device not found: {device_id}[/red]")
+            # Monitor single device - resolve by name or ID
+            try:
+                device = resolve_device(device_id, api, home_id=home.id)
+                devices = [device]
+            except ValidationError as e:
+                formatter.error(str(e))
                 raise click.Abort()
-            devices = [device]
         else:
             # Monitor all devices in home
-            devices = api.get_devices(home_id)
+            devices = api.get_devices(home.id)
 
             if not devices:
-                console.print(f"[yellow]No devices found in home: {home_id}[/yellow]")
+                formatter.warning(
+                    f"No devices found in home: {home.name}",
+                    action="Check that devices are connected to your Tibber account"
+                )
                 return
 
         # Save devices to database
-        home = api.get_homes()
-        home_obj = next((h for h in home if h.id == home_id), None)
-        if home_obj:
-            ctx.database.save_home(home_obj)
+        ctx.database.save_home(home)
 
         for device in devices:
-            ctx.database.save_device(home_id, device)
+            ctx.database.save_device(home.id, device)
 
         # Create monitor
         config = MonitorConfig(
@@ -585,15 +594,15 @@ def monitor_start(
 
         # Setup graceful shutdown
         def signal_handler(sig, frame):
-            console.print("\n[yellow]Stopping monitor...[/yellow]")
+            formatter.warning("Stopping monitor...")
             monitor.stop()
 
         signal.signal(signal.SIGINT, signal_handler)
 
         # Start monitoring
-        console.print(f"[green]✓ Starting monitoring for {len(devices)} device(s)[/green]")
-        console.print(f"[dim]Min interval: {min_interval}s, Max interval: {max_interval}s[/dim]")
-        console.print("[dim]Press Ctrl+C to stop[/dim]\n")
+        formatter.success(f"Starting monitoring for {len(devices)} device(s)")
+        formatter.info(f"Min interval: {min_interval}s, Max interval: {max_interval}s")
+        formatter.info("Press Ctrl+C to stop\n")
 
         for device in devices:
             console.print(f"  - {device.name} ({device.id})")
@@ -601,12 +610,12 @@ def monitor_start(
         console.print()
 
         # Run monitor loop
-        monitor.monitor_devices(home_id, devices)
+        monitor.monitor_devices(home.id, devices)
 
-        console.print("[green]✓ Monitoring stopped[/green]")
+        formatter.success("Monitoring stopped")
 
     except Exception as e:
-        console.print(f"[red]✗ Error starting monitor: {e}[/red]")
+        formatter.error(f"Error starting monitor: {e}")
         raise click.Abort()
 
 
@@ -722,8 +731,8 @@ def viz_plot(
 
 @viz.command("multi")
 @click.argument("device_id")
-@click.option("--home-id", "-h", required=True, help="Home ID containing the device")
-@click.option("--metrics", "-m", required=True, help="Comma-separated list of metrics to plot")
+@click.option("--home-id", "-h", required=True, help="Home name, ID, or ID prefix")
+@click.option("--metrics", "-m", required=True, help="Comma-separated list of metric names or prefixes")
 @click.option(
     "--output", "-o", type=click.Path(), help="Output HTML file (default: plot_<device>_multi.html)"
 )
@@ -741,55 +750,87 @@ def viz_multi(
 ):
     """Create multi-metric plot for a device.
 
-    DEVICE_ID: The ID of the device
+    DEVICE_ID: Device name, ID, or ID prefix
     """
+    from tibber_explorer.cli_formatting import formatter
     from tibber_explorer.visualization import Visualizer
 
     try:
-        # Parse metrics
-        metric_list = [m.strip() for m in metrics.split(",")]
-
-        # Get device info
+        # Smart resolution for home and device
         api = ctx.get_api_client()
-        device = api.get_device(home_id, device_id)
 
-        if not device:
-            console.print(f"[red]✗ Device not found: {device_id}[/red]")
+        # Resolve home by name or ID
+        try:
+            home = resolve_home(home_id, api)
+        except ValidationError as e:
+            formatter.error(str(e))
+            raise click.Abort()
+
+        # Resolve device by name or ID
+        try:
+            device = resolve_device(device_id, api, home_id=home.id)
+        except ValidationError as e:
+            formatter.error(str(e))
             raise click.Abort()
 
         # Fetch measurements from database
         measurements = ctx.database.get_measurements(
-            device_id=device_id,
+            device_id=device.id,
             start_time=start,
             end_time=end,
         )
 
         if not measurements:
-            console.print(f"[yellow]No measurements found for device: {device.name}[/yellow]")
+            formatter.warning(
+                f"No measurements found for device: {device.name}",
+                action="Try monitoring the device first with 'tibber-explorer monitor start'"
+            )
             return
+
+        # Get available metrics from measurements
+        all_metrics = set()
+        for m in measurements:
+            all_metrics.update(m.values.keys())
+        available_metrics = sorted(all_metrics)
+
+        # Parse and resolve metrics
+        input_metrics = [m.strip() for m in metrics.split(",")]
+        resolved_metrics = []
+        for metric in input_metrics:
+            try:
+                resolved_metric = resolve_metric(metric, available_metrics)
+                resolved_metrics.append(resolved_metric)
+            except ValidationError as e:
+                formatter.error(str(e))
+                raise click.Abort()
 
         # Determine output path
         if not output:
-            output = f"plot_{device_id[:8]}_multi.html"
+            output = f"plot_{device.id[:8]}_multi.html"
 
-        output_path = Path(output)
+        output_path = Path(output).resolve()
 
         # Create visualization
         visualizer = Visualizer()
-        fig = visualizer.create_multi_metric_plot(measurements, device, metric_list)
+        fig = visualizer.create_multi_metric_plot(measurements, device, resolved_metrics)
         visualizer.save_plot(fig, output_path)
 
-        console.print(f"[green]✓ Multi-metric plot saved to {output_path}[/green]")
-        console.print("[dim]Open the file in a browser to view the interactive plot[/dim]")
+        # Get file size for display
+        file_size = output_path.stat().st_size if output_path.exists() else None
+
+        # Display success with file info
+        formatter.success(f"Created multi-metric plot for {device.name}")
+        formatter.file_info(output_path, size=file_size)
+        formatter.info("Open the file in a browser to view the interactive plot")
 
     except Exception as e:
-        console.print(f"[red]✗ Error creating plot: {e}[/red]")
+        formatter.error(f"Error creating plot: {e}")
         raise click.Abort()
 
 
 @viz.command("stats")
 @click.argument("device_id")
-@click.option("--home-id", "-h", required=True, help="Home ID containing the device")
+@click.option("--home-id", "-h", required=True, help="Home name, ID, or ID prefix")
 @click.option("--start", "-s", type=click.DateTime(), help="Start time (ISO format)")
 @click.option("--end", "-e", type=click.DateTime(), help="End time (ISO format)")
 @click.pass_obj
@@ -802,28 +843,41 @@ def viz_stats(
 ):
     """Show statistics for device measurements.
 
-    DEVICE_ID: The ID of the device
+    DEVICE_ID: Device name, ID, or ID prefix
     """
+    from tibber_explorer.cli_formatting import formatter
     from tibber_explorer.visualization import calculate_statistics
 
     try:
-        # Get device info
+        # Smart resolution for home and device
         api = ctx.get_api_client()
-        device = api.get_device(home_id, device_id)
 
-        if not device:
-            console.print(f"[red]✗ Device not found: {device_id}[/red]")
+        # Resolve home by name or ID
+        try:
+            home = resolve_home(home_id, api)
+        except ValidationError as e:
+            formatter.error(str(e))
+            raise click.Abort()
+
+        # Resolve device by name or ID
+        try:
+            device = resolve_device(device_id, api, home_id=home.id)
+        except ValidationError as e:
+            formatter.error(str(e))
             raise click.Abort()
 
         # Fetch measurements from database
         measurements = ctx.database.get_measurements(
-            device_id=device_id,
+            device_id=device.id,
             start_time=start,
             end_time=end,
         )
 
         if not measurements:
-            console.print(f"[yellow]No measurements found for device: {device.name}[/yellow]")
+            formatter.warning(
+                f"No measurements found for device: {device.name}",
+                action="Try monitoring the device first with 'tibber-explorer monitor start'"
+            )
             return
 
         # Get all available metrics
@@ -855,7 +909,7 @@ def viz_stats(
         console.print(table)
 
     except Exception as e:
-        console.print(f"[red]✗ Error calculating statistics: {e}[/red]")
+        formatter.error(f"Error calculating statistics: {e}")
         raise click.Abort()
 
 
