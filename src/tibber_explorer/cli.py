@@ -121,10 +121,16 @@ def config_info(ctx: AppContext):
     table.add_column("Item", style="cyan")
     table.add_column("Path", style="green")
 
-    table.add_row("Data Directory", str(ctx.data_dir))
-    table.add_row("Cache Directory", str(ctx.cache_dir))
-    table.add_row("Database", str(ctx.data_dir / "tibber.db"))
-    table.add_row("Token File", str(ctx.cache_dir / "token.json"))
+    # Use absolute paths for clarity
+    data_dir = Path(ctx.data_dir).resolve()
+    cache_dir = Path(ctx.cache_dir).resolve()
+    db_path = (data_dir / "tibber.db").resolve()
+    token_path = (cache_dir / "token.json").resolve()
+
+    table.add_row("Data Directory", str(data_dir))
+    table.add_row("Cache Directory", str(cache_dir))
+    table.add_row("Database", str(db_path))
+    table.add_row("Token File", str(token_path))
 
     console.print(table)
 
@@ -144,10 +150,12 @@ def auth():
 @click.pass_obj
 def auth_login(ctx: AppContext):
     """Authenticate with Tibber API."""
+    from tibber_explorer.cli_formatting import formatter
+
     # Check if already authenticated
     token_data = ctx.token_manager.load_token()
     if token_data and not ctx.token_manager.is_token_expired(token_data):
-        console.print("[yellow]Already authenticated[/yellow]")
+        formatter.warning("Already authenticated")
         if not click.confirm("Re-authenticate?"):
             return
 
@@ -158,9 +166,12 @@ def auth_login(ctx: AppContext):
         # Exchange for token
         token_data = ctx.oauth_client.exchange_code_for_token(code, state)
 
-        console.print("[green]✓ Authentication successful![/green]")
+        formatter.success("Authentication successful!")
     except Exception as e:
-        console.print(f"[red]✗ Authentication failed: {e}[/red]")
+        formatter.error(
+            f"Authentication failed: {e}",
+            hint="Check your client credentials and try again"
+        )
         raise click.Abort()
 
 
@@ -168,58 +179,68 @@ def auth_login(ctx: AppContext):
 @click.pass_obj
 def auth_status(ctx: AppContext):
     """Show authentication status."""
+    from tibber_explorer.cli_formatting import formatter
+
     token_data = ctx.token_manager.load_token()
 
     if not token_data:
-        console.print("[red]Not authenticated[/red]")
-        console.print("Run 'tibber-explorer auth login' to authenticate")
+        formatter.error("Not authenticated")
+        formatter.info("Run 'tibber-explorer auth login' to authenticate")
         return
 
     expired = ctx.token_manager.is_token_expired(token_data)
     expires_at = datetime.fromtimestamp(token_data["expires_at"])
 
-    status = "[red]Expired[/red]" if expired else "[green]Valid[/green]"
-    console.print(f"Status: {status}")
-    console.print(f"Expires: {expires_at}")
-
     if expired:
-        console.print(
-            "\n[yellow]Token expired. It will be automatically refreshed on next API call.[/yellow]"
+        console.print("Status: [red]Expired[/red]")
+        console.print(f"Expires: {expires_at}")
+        formatter.warning(
+            "Token expired",
+            action="It will be automatically refreshed on next API call"
         )
+    else:
+        console.print("Status: [green]Valid[/green]")
+        console.print(f"Expires: {expires_at}")
 
 
 @auth.command("logout")
 @click.pass_obj
 def auth_logout(ctx: AppContext):
     """Remove authentication token."""
+    from tibber_explorer.cli_formatting import formatter
+
     if ctx.token_manager.token_file.exists():
         ctx.token_manager.token_file.unlink()
-        console.print("[green]✓ Logged out successfully[/green]")
+        formatter.success("Logged out successfully")
     else:
-        console.print("[yellow]Not logged in[/yellow]")
+        formatter.warning("Not logged in")
 
 
 @auth.command("refresh")
 @click.pass_obj
 def auth_refresh(ctx: AppContext):
     """Force token refresh."""
+    from tibber_explorer.cli_formatting import formatter
+
     token_data = ctx.token_manager.load_token()
 
     if not token_data:
-        console.print("[red]Not authenticated[/red]")
+        formatter.error("Not authenticated")
         raise click.Abort()
 
     try:
         refresh_token = token_data.get("refresh_token")
         if not refresh_token:
-            console.print("[red]No refresh token available[/red]")
+            formatter.error("No refresh token available")
             raise click.Abort()
 
         ctx.oauth_client.refresh_access_token(refresh_token)
-        console.print("[green]✓ Token refreshed successfully[/green]")
+        formatter.success("Token refreshed successfully")
     except Exception as e:
-        console.print(f"[red]✗ Refresh failed: {e}[/red]")
-        console.print("[yellow]Try logging in again with 'tibber-explorer auth login'[/yellow]")
+        formatter.error(
+            f"Refresh failed: {e}",
+            hint="Try logging in again with 'tibber-explorer auth login'"
+        )
         raise click.Abort()
 
 
