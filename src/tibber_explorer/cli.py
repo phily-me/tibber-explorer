@@ -8,7 +8,14 @@ import click
 from rich.table import Table
 
 from tibber_explorer.auth import OAuthClient, TokenManager
-from tibber_explorer.cli_utils import console, start_oauth_flow, resolve_home, resolve_device, ValidationError
+from tibber_explorer.cli_utils import (
+    console,
+    start_oauth_flow,
+    resolve_home,
+    resolve_device,
+    resolve_metric,
+    ValidationError,
+)
 from tibber_explorer.client import TibberAPIClient
 from tibber_explorer.config import TibberConfig, get_cache_dir, get_data_dir
 from tibber_explorer.persistence import Database
@@ -596,7 +603,7 @@ def viz():
 @viz.command("plot")
 @click.argument("device_id")
 @click.argument("metric")
-@click.option("--home-id", "-h", required=True, help="Home ID containing the device")
+@click.option("--home-id", "-h", required=True, help="Home name, ID, or ID prefix")
 @click.option(
     "--output",
     "-o",
@@ -617,59 +624,78 @@ def viz_plot(
 ):
     """Create time-series plot for a device metric.
 
-    DEVICE_ID: The ID of the device
-    METRIC: The metric to plot (e.g., temperature, humidity)
+    DEVICE_ID: Device name, ID, or ID prefix
+    METRIC: Metric name or prefix (e.g., 'temp' for 'temperature')
     """
+    from tibber_explorer.cli_formatting import formatter
     from tibber_explorer.visualization import Visualizer
 
     try:
-        # Get device info
+        # Smart resolution for home and device
         api = ctx.get_api_client()
-        device = api.get_device(home_id, device_id)
 
-        if not device:
-            console.print(f"[red]✗ Device not found: {device_id}[/red]")
+        # Resolve home by name or ID
+        try:
+            home = resolve_home(home_id, api)
+        except ValidationError as e:
+            formatter.error(str(e))
+            raise click.Abort()
+
+        # Resolve device by name or ID (within home context)
+        try:
+            device = resolve_device(device_id, api, home_id=home.id)
+        except ValidationError as e:
+            formatter.error(str(e))
             raise click.Abort()
 
         # Fetch measurements from database
         measurements = ctx.database.get_measurements(
-            device_id=device_id,
+            device_id=device.id,  # Use resolved device ID
             start_time=start,
             end_time=end,
         )
 
         if not measurements:
-            console.print(f"[yellow]No measurements found for device: {device.name}[/yellow]")
+            formatter.warning(
+                f"No measurements found for device: {device.name}",
+                action="Try monitoring the device first with 'tibber-explorer monitor start'"
+            )
             return
 
-        # Check if metric exists
-        has_metric = any(metric in m.values for m in measurements)
-        if not has_metric:
-            console.print(f"[yellow]Metric '{metric}' not found in measurements[/yellow]")
-            console.print("\n[dim]Available metrics:[/dim]")
-            all_metrics = set()
-            for m in measurements:
-                all_metrics.update(m.values.keys())
-            for m in sorted(all_metrics):
-                console.print(f"  - {m}")
-            return
+        # Get available metrics from measurements
+        all_metrics = set()
+        for m in measurements:
+            all_metrics.update(m.values.keys())
+        available_metrics = sorted(all_metrics)
+
+        # Resolve metric by name or prefix
+        try:
+            resolved_metric = resolve_metric(metric, available_metrics)
+        except ValidationError as e:
+            formatter.error(str(e))
+            raise click.Abort()
 
         # Determine output path
         if not output:
-            output = f"plot_{device_id[:8]}_{metric}.html"
+            output = f"plot_{device.id[:8]}_{resolved_metric}.html"
 
-        output_path = Path(output)
+        output_path = Path(output).resolve()
 
         # Create visualization
         visualizer = Visualizer()
-        fig = visualizer.create_time_series_plot(measurements, device, metric)
+        fig = visualizer.create_time_series_plot(measurements, device, resolved_metric)
         visualizer.save_plot(fig, output_path)
 
-        console.print(f"[green]✓ Plot saved to {output_path}[/green]")
-        console.print("[dim]Open the file in a browser to view the interactive plot[/dim]")
+        # Get file size for display
+        file_size = output_path.stat().st_size if output_path.exists() else None
+
+        # Display success with file info
+        formatter.success(f"Created plot for {device.name} - {resolved_metric}")
+        formatter.file_info(output_path, size=file_size)
+        formatter.info("Open the file in a browser to view the interactive plot")
 
     except Exception as e:
-        console.print(f"[red]✗ Error creating plot: {e}[/red]")
+        formatter.error(f"Error creating plot: {e}")
         raise click.Abort()
 
 

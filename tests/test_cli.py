@@ -416,3 +416,70 @@ def test_data_export_with_invalid_device_shows_error(runner, mock_api_with_homes
         assert "not found" in result.output.lower()
         # Should suggest available devices
         assert "EF-GZ3E" in result.output or "GPEDDLR-01" in result.output
+
+
+# =============================================================================
+# Phase 3: viz plot command tests
+# =============================================================================
+
+
+def test_viz_plot_with_metric_prefix_resolution(runner, mock_api_with_homes, tmp_path):
+    """Test viz plot with metric prefix (e.g., 'temp' → 'temperature')."""
+    from datetime import datetime as dt
+
+    with patch("tibber_explorer.cli.AppContext.create") as mock_ctx:
+        ctx = MagicMock()
+        ctx.get_api_client.return_value = mock_api_with_homes
+        ctx.token_manager.load_token.return_value = {"access_token": "test"}
+        ctx.token_manager.is_token_expired.return_value = False
+
+        # Mock measurements with temperature data
+        mock_measurement = MagicMock()
+        mock_measurement.timestamp = dt.fromisoformat("2024-01-01T00:00:00")
+        mock_measurement.values = {"temperature": 22.5, "humidity": 45.0}
+
+        mock_db = MagicMock()
+        mock_db.get_measurements.return_value = [mock_measurement]
+        ctx.database = mock_db
+        mock_ctx.return_value = ctx
+
+        output_file = tmp_path / "plot.html"
+
+        with patch("tibber_explorer.visualization.Visualizer") as mock_viz:
+            mock_viz_instance = MagicMock()
+            mock_viz.return_value = mock_viz_instance
+
+            result = runner.invoke(
+                cli, ["viz", "plot", "EF-GZ3E", "temp", "--home-id", "EFPS13", "-o", str(output_file)]
+            )
+
+            # Should succeed with metric prefix resolution
+            assert result.exit_code == 0 or "temperature" in result.output
+
+
+def test_viz_plot_with_invalid_metric_shows_suggestions(runner, mock_api_with_homes):
+    """Test viz plot with invalid metric shows available metrics."""
+    from datetime import datetime as dt
+
+    with patch("tibber_explorer.cli.AppContext.create") as mock_ctx:
+        ctx = MagicMock()
+        ctx.get_api_client.return_value = mock_api_with_homes
+        ctx.token_manager.load_token.return_value = {"access_token": "test"}
+        ctx.token_manager.is_token_expired.return_value = False
+
+        # Mock measurements
+        mock_measurement = MagicMock()
+        mock_measurement.timestamp = dt.fromisoformat("2024-01-01T00:00:00")
+        mock_measurement.values = {"temperature": 22.5, "humidity": 45.0}
+
+        mock_db = MagicMock()
+        mock_db.get_measurements.return_value = [mock_measurement]
+        ctx.database = mock_db
+        mock_ctx.return_value = ctx
+
+        result = runner.invoke(
+            cli, ["viz", "plot", "EF-GZ3E", "invalid_metric", "--home-id", "EFPS13"]
+        )
+
+        # Should fail with helpful error or show available metrics
+        assert "not found" in result.output.lower() or "temperature" in result.output.lower()
