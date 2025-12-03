@@ -303,3 +303,60 @@ def test_devices_list_with_invalid_home_shows_suggestions(runner, mock_api_with_
         assert "not found" in result.output.lower()
         # Should suggest available homes
         assert "EFPS13" in result.output or "DDBS05" in result.output
+
+
+# =============================================================================
+# Phase 3: homes list command tests
+# =============================================================================
+
+
+def test_homes_list_displays_homes(runner, mock_api_with_homes):
+    """Test homes list displays all homes."""
+    with patch("tibber_explorer.cli.AppContext.create") as mock_ctx:
+        ctx = MagicMock()
+        ctx.get_api_client.return_value = mock_api_with_homes
+        ctx.token_manager.load_token.return_value = {"access_token": "test"}
+        ctx.token_manager.is_token_expired.return_value = False
+        mock_ctx.return_value = ctx
+
+        result = runner.invoke(cli, ["homes", "list"])
+
+        # Should succeed and show homes
+        assert result.exit_code == 0
+        assert "EFPS13" in result.output
+        assert "DDBS05" in result.output
+
+
+def test_homes_list_with_full_id_option(runner, mock_api_with_homes):
+    """Test homes list with --full-id shows complete IDs."""
+    with patch("tibber_explorer.cli.AppContext.create") as mock_ctx:
+        ctx = MagicMock()
+        ctx.get_api_client.return_value = mock_api_with_homes
+        ctx.token_manager.load_token.return_value = {"access_token": "test"}
+        ctx.token_manager.is_token_expired.return_value = False
+        mock_ctx.return_value = ctx
+
+        result = runner.invoke(cli, ["homes", "list", "--full-id"])
+
+        # Should succeed and show full IDs
+        assert result.exit_code == 0
+        assert "home-abc123" in result.output
+        assert "home-xyz789" in result.output
+
+
+def test_homes_list_empty_shows_helpful_message(runner):
+    """Test homes list with no homes shows helpful message."""
+    with patch("tibber_explorer.cli.AppContext.create") as mock_ctx:
+        ctx = MagicMock()
+        mock_api = MagicMock()
+        mock_api.get_homes.return_value = []
+        ctx.get_api_client.return_value = mock_api
+        ctx.token_manager.load_token.return_value = {"access_token": "test"}
+        ctx.token_manager.is_token_expired.return_value = False
+        mock_ctx.return_value = ctx
+
+        result = runner.invoke(cli, ["homes", "list"])
+
+        # Should succeed but show no homes
+        assert result.exit_code == 0
+        assert "no homes" in result.output.lower() or "0" in result.output

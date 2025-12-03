@@ -228,28 +228,41 @@ def homes():
 
 
 @homes.command("list")
+@click.option("--full-id", "-f", is_flag=True, help="Display full home IDs")
 @click.pass_obj
-def homes_list(ctx: AppContext):
+def homes_list(ctx: AppContext, full_id: bool):
     """List all Tibber homes."""
     try:
         api = ctx.get_api_client()
         homes = api.get_homes()
 
         if not homes:
-            console.print("[yellow]No homes found[/yellow]")
+            from tibber_explorer.cli_formatting import formatter
+            formatter.warning("No homes found", action="Check your Tibber account access")
             return
 
-        table = Table(title=f"Tibber Homes ({len(homes)})")
-        table.add_column("Name", style="cyan")
-        table.add_column("ID", style="dim")
+        if full_id:
+            # Display full IDs, one per line
+            from tibber_explorer.cli_formatting import formatter
+            formatter.info(f"Found {len(homes)} home(s):")
+            for home in homes:
+                console.print(f"  [cyan]{home.name}[/cyan]: {home.id}")
+        else:
+            # Standard table view with truncated IDs
+            table = Table(title=f"Tibber Homes ({len(homes)})")
+            table.add_column("Name", style="cyan")
+            table.add_column("ID", style="dim")
 
-        for home in homes:
-            table.add_row(home.name, home.id)
+            for home in homes:
+                # Truncate ID for better readability
+                display_id = home.id if len(home.id) <= 20 else f"{home.id[:20]}..."
+                table.add_row(home.name, display_id)
 
-        console.print(table)
+            console.print(table)
 
     except Exception as e:
-        console.print(f"[red]✗ Error fetching homes: {e}[/red]")
+        from tibber_explorer.cli_formatting import formatter
+        formatter.error(f"Error fetching homes: {e}")
         raise click.Abort()
 
 
