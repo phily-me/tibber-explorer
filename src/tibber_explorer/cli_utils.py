@@ -335,3 +335,205 @@ def validate_device_exists(api_client, home_id: str, device_id: str):
         if isinstance(e, ValidationError):
             raise
         raise ValidationError(f"Failed to fetch device: {e}")
+
+
+# ============================================================================
+# Smart ID Resolution (Fuzzy Matching)
+# ============================================================================
+
+
+def resolve_home(input_str: str, api_client):
+    """Resolve home by name or ID prefix.
+
+    Resolution order:
+    1. Exact name match (case-insensitive)
+    2. ID prefix match
+    3. Raise error with suggestions if ambiguous/not found
+
+    Args:
+        input_str: Home name, ID, or ID prefix
+        api_client: TibberAPIClient instance
+
+    Returns:
+        Home object
+
+    Raises:
+        ValidationError: If not found or ambiguous
+    """
+    homes = api_client.get_homes()
+
+    if not homes:
+        raise ValidationError("No homes found. Make sure you have access to at least one home.")
+
+    input_lower = input_str.lower()
+
+    # Try exact name match (case-insensitive)
+    for home in homes:
+        if home.name.lower() == input_lower:
+            return home
+
+    # Try ID prefix match
+    matching_homes = [h for h in homes if h.id.lower().startswith(input_lower)]
+
+    if len(matching_homes) == 1:
+        return matching_homes[0]
+    elif len(matching_homes) > 1:
+        # Ambiguous - multiple matches
+        home_list = ", ".join([f"{h.name} ({h.id})" for h in matching_homes])
+        raise ValidationError(
+            f"Ambiguous home identifier '{input_str}'. Multiple matches found: {home_list}. "
+            f"Please be more specific."
+        )
+
+    # Not found - provide helpful error
+    available = ", ".join([f"{h.name} ({h.id[:16]}...)" for h in homes])
+    raise ValidationError(
+        f"Home not found: '{input_str}'. "
+        f"Available homes: {available}. "
+        f"Run 'tibber-explorer homes list' to see all homes."
+    )
+
+
+def resolve_device(input_str: str, api_client, home_id: str | None = None):
+    """Resolve device by name or ID prefix.
+
+    Resolution order:
+    1. Exact name match (case-insensitive)
+    2. If multiple matches and home_id provided, filter by home
+    3. If multiple matches without home_id, raise error
+    4. ID prefix match
+    5. Raise error with suggestions if not found
+
+    Args:
+        input_str: Device name, ID, or ID prefix
+        api_client: TibberAPIClient instance
+        home_id: Optional home ID for disambiguation
+
+    Returns:
+        Device object
+
+    Raises:
+        ValidationError: If not found or ambiguous
+    """
+    homes = api_client.get_homes()
+
+    if not homes:
+        raise ValidationError("No homes found. Make sure you have access to at least one home.")
+
+    input_lower = input_str.lower()
+
+    # If home_id provided, only search that home
+    if home_id:
+        devices = api_client.get_devices(home_id)
+
+        # Try exact name match
+        for device in devices:
+            if device.info.name.lower() == input_lower:
+                return device
+
+        # Try ID prefix match
+        matching_devices = [d for d in devices if d.id.lower().startswith(input_lower)]
+
+        if len(matching_devices) == 1:
+            return matching_devices[0]
+        elif len(matching_devices) > 1:
+            device_list = ", ".join([f"{d.info.name} ({d.id[:16]}...)" for d in matching_devices])
+            raise ValidationError(
+                f"Ambiguous device identifier '{input_str}' in home {home_id}. "
+                f"Multiple matches: {device_list}. Please be more specific."
+            )
+
+        # Not found in this home
+        available = ", ".join([f"{d.info.name} ({d.id[:16]}...)" for d in devices])
+        raise ValidationError(
+            f"Device not found: '{input_str}' in home {home_id}. Available devices: {available}"
+        )
+
+    # No home_id - search all homes
+    all_matching_devices = []
+
+    for home in homes:
+        devices = api_client.get_devices(home.id)
+
+        for device in devices:
+            # Exact name match
+            if device.info.name.lower() == input_lower:
+                all_matching_devices.append((home, device))
+            # ID prefix match
+            elif device.id.lower().startswith(input_lower):
+                all_matching_devices.append((home, device))
+
+    if len(all_matching_devices) == 1:
+        return all_matching_devices[0][1]
+    elif len(all_matching_devices) > 1:
+        # Multiple matches - user needs to specify home
+        device_list = ", ".join([f"{d.info.name} in {h.name}" for h, d in all_matching_devices])
+        raise ValidationError(
+            f"Ambiguous device identifier '{input_str}'. Found in multiple homes: {device_list}. "
+            f"Please specify --home <home_id> to disambiguate."
+        )
+
+    # Not found anywhere
+    all_devices = []
+    for home in homes:
+        devices = api_client.get_devices(home.id)
+        all_devices.extend([(home, d) for d in devices])
+
+    if all_devices:
+        available = ", ".join([f"{d.info.name} in {h.name}" for h, d in all_devices[:5]])
+        if len(all_devices) > 5:
+            available += f" (and {len(all_devices) - 5} more)"
+
+        raise ValidationError(
+            f"Device not found: '{input_str}'. "
+            f"Available devices: {available}. "
+            f"Run 'tibber-explorer devices list --all' to see all devices."
+        )
+    else:
+        raise ValidationError("No devices found in any home.")
+
+
+def resolve_metric(input_str: str, available_metrics: list[str]) -> str:
+    """Resolve metric by name or prefix.
+
+    Resolution order:
+    1. Exact match (case-insensitive)
+    2. Prefix match
+    3. Raise error with suggestions if ambiguous/not found
+
+    Args:
+        input_str: Metric name or prefix
+        available_metrics: List of available metric names
+
+    Returns:
+        Matched metric name
+
+    Raises:
+        ValidationError: If not found or ambiguous
+    """
+    if not available_metrics:
+        raise ValidationError("No metrics available.")
+
+    input_lower = input_str.lower()
+
+    # Try exact match (case-insensitive)
+    for metric in available_metrics:
+        if metric.lower() == input_lower:
+            return metric
+
+    # Try prefix match
+    matching_metrics = [m for m in available_metrics if m.lower().startswith(input_lower)]
+
+    if len(matching_metrics) == 1:
+        return matching_metrics[0]
+    elif len(matching_metrics) > 1:
+        # Ambiguous - multiple matches
+        metric_list = ", ".join(matching_metrics)
+        raise ValidationError(
+            f"Ambiguous metric '{input_str}'. Multiple matches: {metric_list}. "
+            f"Please be more specific."
+        )
+
+    # Not found - provide suggestions
+    available = ", ".join(available_metrics)
+    raise ValidationError(f"Metric not found: '{input_str}'. Available metrics: {available}")
