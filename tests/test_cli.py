@@ -360,3 +360,59 @@ def test_homes_list_empty_shows_helpful_message(runner):
         # Should succeed but show no homes
         assert result.exit_code == 0
         assert "no homes" in result.output.lower() or "0" in result.output
+
+
+# =============================================================================
+# Phase 3: data export command tests
+# =============================================================================
+
+
+def test_data_export_with_home_and_device_names(runner, mock_api_with_homes, tmp_path):
+    """Test data export with home name and device name (smart resolution)."""
+    from datetime import datetime as dt
+    with patch("tibber_explorer.cli.AppContext.create") as mock_ctx:
+        ctx = MagicMock()
+        ctx.get_api_client.return_value = mock_api_with_homes
+        ctx.token_manager.load_token.return_value = {"access_token": "test"}
+        ctx.token_manager.is_token_expired.return_value = False
+
+        # Mock database with proper measurement structures
+        mock_measurement = MagicMock()
+        mock_measurement.timestamp = dt.fromisoformat("2024-01-01T00:00:00")
+        mock_measurement.values = {"battery_percentage": 85.0}
+
+        mock_db = MagicMock()
+        mock_db.get_measurements.return_value = [mock_measurement]
+        ctx.database = mock_db
+        mock_ctx.return_value = ctx
+
+        output_file = tmp_path / "export.csv"
+        result = runner.invoke(
+            cli, ["data", "export", "EF-GZ3E", "--home-id", "EFPS13", "-o", str(output_file)]
+        )
+
+        # Should succeed
+        assert result.exit_code == 0
+        # Should show file info with absolute path
+        assert "export.csv" in result.output or str(output_file) in result.output
+
+
+def test_data_export_with_invalid_device_shows_error(runner, mock_api_with_homes, tmp_path):
+    """Test data export with invalid device name shows helpful error."""
+    with patch("tibber_explorer.cli.AppContext.create") as mock_ctx:
+        ctx = MagicMock()
+        ctx.get_api_client.return_value = mock_api_with_homes
+        ctx.token_manager.load_token.return_value = {"access_token": "test"}
+        ctx.token_manager.is_token_expired.return_value = False
+        ctx.database = MagicMock()
+        mock_ctx.return_value = ctx
+
+        result = runner.invoke(
+            cli, ["data", "export", "INVALID-DEVICE", "--home-id", "EFPS13", "-o", str(tmp_path / "out.csv")]
+        )
+
+        # Should fail with helpful error
+        assert result.exit_code != 0
+        assert "not found" in result.output.lower()
+        # Should suggest available devices
+        assert "EF-GZ3E" in result.output or "GPEDDLR-01" in result.output

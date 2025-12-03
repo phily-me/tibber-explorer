@@ -8,7 +8,7 @@ import click
 from rich.table import Table
 
 from tibber_explorer.auth import OAuthClient, TokenManager
-from tibber_explorer.cli_utils import console, start_oauth_flow, resolve_home, ValidationError
+from tibber_explorer.cli_utils import console, start_oauth_flow, resolve_home, resolve_device, ValidationError
 from tibber_explorer.client import TibberAPIClient
 from tibber_explorer.config import TibberConfig, get_cache_dir, get_data_dir
 from tibber_explorer.persistence import Database
@@ -386,7 +386,7 @@ def data():
 
 @data.command("export")
 @click.argument("device_id")
-@click.option("--home-id", "-h", required=True, help="Home ID containing the device")
+@click.option("--home-id", "-h", required=True, help="Home name, ID, or ID prefix")
 @click.option(
     "--format", "-f", type=click.Choice(["csv", "json"]), default="csv", help="Export format"
 )
@@ -407,35 +407,48 @@ def data_export(
 ):
     """Export device measurements to CSV or JSON.
 
-    DEVICE_ID: The ID of the device to export
+    DEVICE_ID: Device name, ID, or ID prefix
     """
+    from tibber_explorer.cli_formatting import formatter
     from tibber_explorer.visualization import MeasurementExporter
 
     try:
-        # Get device info
+        # Smart resolution for home and device
         api = ctx.get_api_client()
-        device = api.get_device(home_id, device_id)
 
-        if not device:
-            console.print(f"[red]✗ Device not found: {device_id}[/red]")
+        # Resolve home by name or ID
+        try:
+            home = resolve_home(home_id, api)
+        except ValidationError as e:
+            formatter.error(str(e))
+            raise click.Abort()
+
+        # Resolve device by name or ID (within home context)
+        try:
+            device = resolve_device(device_id, api, home_id=home.id)
+        except ValidationError as e:
+            formatter.error(str(e))
             raise click.Abort()
 
         # Fetch measurements from database
         measurements = ctx.database.get_measurements(
-            device_id=device_id,
+            device_id=device.id,  # Use resolved device ID
             start_time=start,
             end_time=end,
         )
 
         if not measurements:
-            console.print(f"[yellow]No measurements found for device: {device.name}[/yellow]")
+            formatter.warning(
+                f"No measurements found for device: {device.name}",
+                action="Try monitoring the device first with 'tibber-explorer monitor start'"
+            )
             return
 
         # Determine output path
         if not output:
-            output = f"device_{device_id[:8]}.{format}"
+            output = f"device_{device.id[:8]}.{format}"
 
-        output_path = Path(output)
+        output_path = Path(output).resolve()
 
         # Export data
         exporter = MeasurementExporter()
@@ -445,12 +458,15 @@ def data_export(
         else:  # json
             exporter.export_to_json_file(measurements, device, output_path)
 
-        console.print(
-            f"[green]✓ Exported {len(measurements)} measurements to {output_path}[/green]"
-        )
+        # Get file size for display
+        file_size = output_path.stat().st_size if output_path.exists() else None
+
+        # Display success with file info
+        formatter.success(f"Exported {len(measurements)} measurements")
+        formatter.file_info(output_path, size=file_size, records=len(measurements))
 
     except Exception as e:
-        console.print(f"[red]✗ Error exporting data: {e}[/red]")
+        formatter.error(f"Error exporting data: {e}")
         raise click.Abort()
 
 
