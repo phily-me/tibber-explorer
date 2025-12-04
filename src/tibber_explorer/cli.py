@@ -1783,19 +1783,24 @@ def viz_live(
     min_interval: int,
     max_interval: int,
 ):
-    """Live visualization of device metrics in real-time.
+    """Interactive TUI for live device monitoring.
 
-    Shows real-time metric updates combining historical data from database
-    with live monitoring data.
+    Launch an interactive terminal UI for monitoring devices in real-time.
+    Use keyboard shortcuts to select homes, devices, and metrics.
 
     HOME_ID: Home name, ID, or ID prefix (optional if --everywhere is used)
+
+    Controls:
+        h - Select homes to monitor
+        d - Select devices to monitor
+        m - Select metrics to display
+        r - Refresh monitoring
+        q - Quit
     """
     import logging
-    import signal
 
     from tibber_explorer.cli_formatting import formatter
-    from tibber_explorer.display import MetricsDisplay
-    from tibber_explorer.monitoring import DeviceMonitor, MonitorConfig
+    from tibber_explorer.tui.app import TibberLiveTUI
 
     # Validation: check flag combinations
     if everywhere and home_id:
@@ -1812,133 +1817,70 @@ def viz_live(
         click.echo(click_ctx.get_help())
         raise click.Abort()
 
-    # Configure minimal logging (errors only)
+    # Configure logging for debugging
+    # For Textual apps, logs go to textual.log file or use textual console
     logging.basicConfig(
-        level=logging.ERROR,
-        format="%(asctime)s - %(message)s",
+        level=logging.INFO,  # Changed to INFO for debugging
+        format="%(asctime)s - %(name)s - %(message)s",
         datefmt="%H:%M:%S",
     )
 
     try:
         api = ctx.get_api_client()
 
-        # Collect homes and devices based on flags
+        # Resolve initial home/device if provided
+        initial_home_id = None
+        initial_device_id = None
+
         if everywhere:
-            # Monitor all devices across all homes
-            homes = api.get_homes()
-
-            if not homes:
-                formatter.warning(
-                    "No homes found",
-                    action="Check that your Tibber account has homes configured",
-                )
-                return
-
-            # Collect all devices from all homes
-            all_devices = []
-            for home in homes:
-                devices = api.get_devices(home.id)
-                all_devices.extend(devices)
-
-            if not all_devices:
-                formatter.warning(
-                    "No devices found",
-                    action="Check that devices are connected to your Tibber account",
-                )
-                return
-
-            # For --everywhere mode, we need to track home_id per device
-            # Store as list of (home, devices) tuples
-            homes_with_devices = []
-            for home in homes:
-                devices = api.get_devices(home.id)
-                if devices:
-                    homes_with_devices.append((home, devices))
-
-            # Flatten for display
-            all_display_devices = []
-            for _, devs in homes_with_devices:
-                all_display_devices.extend(devs)
-
-        else:
-            # Monitor devices in specific home
+            # No initial home - TUI will load all homes
+            initial_home_id = None
+        elif home_id:
+            # Resolve home from CLI argument
             try:
                 home = resolve_home(home_id, api)
+                initial_home_id = home.id
+
+                # Save home to database
+                ctx.database.save_home(home)
+
+                # If device specified, resolve and save it
+                if device_id:
+                    device = resolve_device(device_id, api, home_id=home.id)
+                    initial_device_id = device.id
+                    ctx.database.save_device(home.id, device)
+
             except ValidationError as e:
                 formatter.error(str(e))
                 raise click.Abort()
 
-            if device_id:
-                # Monitor single device
-                try:
-                    device = resolve_device(device_id, api, home_id=home.id)
-                    devices = [device]
-                except ValidationError as e:
-                    formatter.error(str(e))
-                    raise click.Abort()
-            else:
-                # Monitor all devices in home
-                devices = api.get_devices(home.id)
+        # Launch TUI
+        formatter.success("Launching Tibber Live Monitor TUI...")
+        formatter.info("Use keyboard shortcuts: [H]omes [D]evices [M]etrics [Q]uit")
 
-                if not devices:
-                    formatter.warning(
-                        f"No devices found in home: {home.name}",
-                        action="Check that devices are connected to your Tibber account",
-                    )
-                    return
-
-            homes_with_devices = [(home, devices)]
-            all_display_devices = devices
-
-        # Save homes and devices to database
-        for home, devices in homes_with_devices:
-            ctx.database.save_home(home)
-            for device in devices:
-                ctx.database.save_device(home.id, device)
-
-        # Create monitor config
-        config = MonitorConfig(
-            min_poll_interval=min_interval,
-            max_poll_interval=max_interval,
+        app = TibberLiveTUI(
+            api=api,
+            database=ctx.database,
+            initial_home_id=initial_home_id,
+            initial_device_id=initial_device_id,
+            min_interval=min_interval,
+            max_interval=max_interval,
         )
 
-        # Create metrics display with sparklines and trends
-        display = MetricsDisplay(all_display_devices, console, history_size=20)
+        print("\n" + "="*50)
+        print("DEBUG: About to call app.run()")
+        print("="*50 + "\n")
 
-        # For single home, simple setup
-        if len(homes_with_devices) == 1:
-            home, devices = homes_with_devices[0]
+        app.run()
 
-            monitor = DeviceMonitor(
-                api, ctx.database, config, display_callback=display.update_device_data
-            )
+        print("\n" + "="*50)
+        print("DEBUG: app.run() returned")
+        print("="*50 + "\n")
 
-            # Setup graceful shutdown
-            def signal_handler(sig, frame):
-                formatter.warning("Stopping live visualization...")
-                monitor.stop()
-                display.stop()
-
-            signal.signal(signal.SIGINT, signal_handler)
-
-            # Start display and monitoring
-            formatter.success(f"Starting live visualization for {len(devices)} device(s)")
-            formatter.info(f"Home: {home.name}")
-            formatter.info(f"Min interval: {min_interval}s, Max interval: {max_interval}s")
-            formatter.info("Press Ctrl+C to stop\n")
-
-            with display.start():
-                monitor.monitor_devices(home.id, devices)
-
-            formatter.success("Live visualization stopped")
-
-        else:
-            formatter.error("Live visualization with --everywhere flag is not yet supported")
-            formatter.info("Use with a specific home: viz live <home>")
-            raise click.Abort()
+        formatter.success("TUI exited")
 
     except Exception as e:
-        formatter.error(f"Error starting live visualization: {e}")
+        formatter.error(f"Error launching TUI: {e}")
         raise click.Abort()
 
 

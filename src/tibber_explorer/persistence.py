@@ -28,7 +28,8 @@ class Database:
     def _get_connection(self) -> sqlite3.Connection:
         """Get or create database connection with foreign keys enabled."""
         if self.connection is None:
-            self.connection = sqlite3.connect(self.db_path)
+            # Allow connection to be used across threads (needed for TUI monitoring)
+            self.connection = sqlite3.connect(self.db_path, check_same_thread=False)
             self.connection.execute("PRAGMA foreign_keys = ON")
         return self.connection
 

@@ -12,6 +12,7 @@ dependencies = [
     "pydantic-settings>=2.1.0",
     "platformdirs>=4.1.0",
     "plotly>=5.18.0",
+    "textual>=0.80.0",
 ]
 
 [project.optional-dependencies]

@@ -220,6 +220,7 @@ class MetricsDisplay:
 
     def update_device_data(
         self,
+        home_id: str,
         device_id: str,
         measurement: HistoricalDataPoint | None,
         interval: float,
@@ -228,6 +229,7 @@ class MetricsDisplay:
         """Update device data with new measurement.
 
         Args:
+            home_id: Home ID (unused, for compatibility with new DeviceMonitor signature)
             device_id: Device ID
             measurement: Latest measurement or None
             interval: Current poll interval (unused here)

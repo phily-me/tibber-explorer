@@ -57,10 +57,12 @@ class DeviceMonitor:
         self.display_callback = display_callback
 
         # Track last seen measurements per device for change detection
-        self._last_measurements: dict[str, dict[str, Any]] = {}
+        # Key: (home_id, device_id) tuple
+        self._last_measurements: dict[tuple[str, str], dict[str, Any]] = {}
 
         # Track current polling interval per device
-        self._current_intervals: dict[str, float] = {}
+        # Key: (home_id, device_id) tuple
+        self._current_intervals: dict[tuple[str, str], float] = {}
 
         # Flag to stop monitoring loop
         self._should_stop = False
@@ -94,7 +96,7 @@ class DeviceMonitor:
                 return self._poll_realtime_data(home_id, device)
 
         except Exception as e:
-            logger.error(f"Error polling device {device.id}: {e}")
+            logger.error(f"Error polling device {device.id} in home {home_id}: {e}")
             return False
 
     def _poll_historical_data(self, home_id: str, device: Device) -> bool:
@@ -136,10 +138,13 @@ class DeviceMonitor:
         # Get the most recent measurement for change detection
         latest = all_measurements[0]
 
+        # Use (home_id, device_id) as key for multi-home support
+        device_key = (home_id, device.id)
+
         # Check if this is new data (first poll or values changed)
-        if device.id not in self._last_measurements:
+        if device_key not in self._last_measurements:
             # First poll - always save
-            self._last_measurements[device.id] = latest.values
+            self._last_measurements[device_key] = latest.values
             self.database.save_measurements(
                 device_id=device.id,
                 measurements=all_measurements,
@@ -147,9 +152,9 @@ class DeviceMonitor:
             return True
 
         # Compare with last seen values
-        if latest.values != self._last_measurements[device.id]:
+        if latest.values != self._last_measurements[device_key]:
             # Values changed - save and update
-            self._last_measurements[device.id] = latest.values
+            self._last_measurements[device_key] = latest.values
             self.database.save_measurements(
                 device_id=device.id,
                 measurements=all_measurements,
@@ -199,10 +204,13 @@ class DeviceMonitor:
             values=values,
         )
 
+        # Use (home_id, device_id) as key for multi-home support
+        device_key = (home_id, device.id)
+
         # Check if this is new data (first poll or values changed)
-        if device.id not in self._last_measurements:
+        if device_key not in self._last_measurements:
             # First poll - always save
-            self._last_measurements[device.id] = values
+            self._last_measurements[device_key] = values
             self.database.save_measurements(
                 device_id=device.id,
                 measurements=[measurement],
@@ -210,9 +218,9 @@ class DeviceMonitor:
             return True
 
         # Compare with last seen values
-        if values != self._last_measurements[device.id]:
+        if values != self._last_measurements[device_key]:
             # Values changed - save and update
-            self._last_measurements[device.id] = values
+            self._last_measurements[device_key] = values
             self.database.save_measurements(
                 device_id=device.id,
                 measurements=[measurement],
@@ -222,43 +230,48 @@ class DeviceMonitor:
         # No changes detected
         return False
 
-    def get_current_interval(self, device_id: str) -> float:
+    def get_current_interval(self, home_id: str, device_id: str) -> float:
         """Get the current polling interval for a device.
 
         Args:
+            home_id: ID of the home containing the device
             device_id: ID of the device
 
         Returns:
             Current polling interval in seconds
         """
-        return self._current_intervals.get(device_id, self.config.min_poll_interval)
+        device_key = (home_id, device_id)
+        return self._current_intervals.get(device_key, self.config.min_poll_interval)
 
-    def update_interval(self, device_id: str, changed: bool) -> None:
+    def update_interval(self, home_id: str, device_id: str, changed: bool) -> None:
         """Update polling interval based on change detection.
 
         If changes detected: reset to minimum interval
         If no changes: increase interval (up to maximum)
 
         Args:
+            home_id: ID of the home containing the device
             device_id: ID of the device
             changed: Whether changes were detected in last poll
         """
+        device_key = (home_id, device_id)
         if changed:
             # Reset to minimum interval on change
-            self._current_intervals[device_id] = self.config.min_poll_interval
+            self._current_intervals[device_key] = self.config.min_poll_interval
         else:
             # Increase interval (backoff)
-            current = self.get_current_interval(device_id)
+            current = self.get_current_interval(home_id, device_id)
             new_interval = min(
                 current * self.config.backoff_multiplier,
                 self.config.max_poll_interval,
             )
-            self._current_intervals[device_id] = new_interval
+            self._current_intervals[device_key] = new_interval
 
-    def _get_latest_measurement(self, device_id: str) -> Any:
+    def _get_latest_measurement(self, home_id: str, device_id: str) -> Any:
         """Get the latest measurement for a device.
 
         Args:
+            home_id: ID of the home containing the device
             device_id: Device ID
 
         Returns:
@@ -268,55 +281,59 @@ class DeviceMonitor:
 
         from tibber_explorer.models import HistoricalDataPoint
 
-        if device_id in self._last_measurements:
+        device_key = (home_id, device_id)
+        if device_key in self._last_measurements:
             return HistoricalDataPoint(
                 timestamp=datetime.now(UTC),
-                values=self._last_measurements[device_id],
+                values=self._last_measurements[device_key],
             )
         return None
 
-    def monitor_devices(self, home_id: str, devices: list[Device]) -> None:
-        """Monitor multiple devices with adaptive polling.
+    def monitor_devices(self, devices_with_homes: list[tuple[str, Device]]) -> None:
+        """Monitor multiple devices across potentially multiple homes with adaptive polling.
 
         Continuously polls devices until stopped. Each device has its own
         polling interval that adapts based on change detection.
 
         Args:
-            home_id: ID of the home containing the devices
-            devices: List of devices to monitor
+            devices_with_homes: List of (home_id, device) tuples to monitor
         """
-        logger.info(f"Starting monitoring for {len(devices)} devices in home {home_id}")
+        logger.info(f"Starting monitoring for {len(devices_with_homes)} device(s)")
 
-        # Track last poll time per device
-        last_poll_times: dict[str, float] = {}
+        # Track last poll time per device (using device_key)
+        last_poll_times: dict[tuple[str, str], float] = {}
 
         while not self._should_stop:
             current_time = time.time()
 
-            for device in devices:
+            for home_id, device in devices_with_homes:
+                device_key = (home_id, device.id)
+
                 # Check if it's time to poll this device
-                last_poll = last_poll_times.get(device.id, 0)
-                interval = self.get_current_interval(device.id)
+                last_poll = last_poll_times.get(device_key, 0)
+                interval = self.get_current_interval(home_id, device.id)
 
                 if current_time - last_poll >= interval:
                     # Poll the device
-                    logger.debug(f"Polling {device.name}")
+                    logger.debug(f"Polling {device.name} (home: {home_id})")
                     changed = self.poll_device(home_id, device)
 
                     if changed:
                         logger.info(f"✓ {device.name}: Data updated")
 
                     # Update interval based on results
-                    self.update_interval(device.id, changed)
+                    self.update_interval(home_id, device.id, changed)
 
                     # Notify display if callback provided
                     if self.display_callback:
-                        latest_measurement = self._get_latest_measurement(device.id)
-                        interval = self.get_current_interval(device.id)
-                        self.display_callback(device.id, latest_measurement, interval, changed)
+                        latest_measurement = self._get_latest_measurement(home_id, device.id)
+                        interval = self.get_current_interval(home_id, device.id)
+                        self.display_callback(
+                            home_id, device.id, latest_measurement, interval, changed
+                        )
 
                     # Update last poll time
-                    last_poll_times[device.id] = current_time
+                    last_poll_times[device_key] = current_time
 
             # Small sleep to prevent busy-waiting
             time.sleep(0.1)

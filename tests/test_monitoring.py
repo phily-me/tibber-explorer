@@ -181,49 +181,52 @@ def test_poll_device_skips_unchanged_measurements(
 def test_polling_interval_increases_when_no_changes(monitor_config, mock_api_client, mock_database):
     """Polling interval increases when no changes are detected."""
     monitor = DeviceMonitor(mock_api_client, mock_database, monitor_config)
+    home_id = "home-456"
     device_id = "device-123"
 
     # Initial interval
-    assert monitor.get_current_interval(device_id) == monitor_config.min_poll_interval
+    assert monitor.get_current_interval(home_id, device_id) == monitor_config.min_poll_interval
 
     # Report no change
-    monitor.update_interval(device_id, changed=False)
+    monitor.update_interval(home_id, device_id, changed=False)
 
     # Interval should increase by backoff multiplier
     expected = monitor_config.min_poll_interval * monitor_config.backoff_multiplier
-    assert monitor.get_current_interval(device_id) == expected
+    assert monitor.get_current_interval(home_id, device_id) == expected
 
 
 def test_polling_interval_resets_on_change_detected(monitor_config, mock_api_client, mock_database):
     """Polling interval resets to minimum when changes are detected."""
     monitor = DeviceMonitor(mock_api_client, mock_database, monitor_config)
+    home_id = "home-456"
     device_id = "device-123"
 
     # Increase interval by reporting no changes
-    monitor.update_interval(device_id, changed=False)
-    monitor.update_interval(device_id, changed=False)
+    monitor.update_interval(home_id, device_id, changed=False)
+    monitor.update_interval(home_id, device_id, changed=False)
 
     # Interval should be higher now
-    assert monitor.get_current_interval(device_id) > monitor_config.min_poll_interval
+    assert monitor.get_current_interval(home_id, device_id) > monitor_config.min_poll_interval
 
     # Report a change
-    monitor.update_interval(device_id, changed=True)
+    monitor.update_interval(home_id, device_id, changed=True)
 
     # Interval should reset to minimum
-    assert monitor.get_current_interval(device_id) == monitor_config.min_poll_interval
+    assert monitor.get_current_interval(home_id, device_id) == monitor_config.min_poll_interval
 
 
 def test_monitor_respects_max_polling_interval(monitor_config, mock_api_client, mock_database):
     """Polling interval never exceeds maximum configured value."""
     monitor = DeviceMonitor(mock_api_client, mock_database, monitor_config)
+    home_id = "home-456"
     device_id = "device-123"
 
     # Keep reporting no changes until we exceed max
     for _ in range(10):
-        monitor.update_interval(device_id, changed=False)
+        monitor.update_interval(home_id, device_id, changed=False)
 
     # Interval should be capped at max
-    assert monitor.get_current_interval(device_id) <= monitor_config.max_poll_interval
+    assert monitor.get_current_interval(home_id, device_id) <= monitor_config.max_poll_interval
 
 
 def test_monitor_loop_can_be_stopped(monitor_config, mock_api_client, mock_database, sample_device):
@@ -257,7 +260,7 @@ def test_monitor_loop_can_be_stopped(monitor_config, mock_api_client, mock_datab
         return False
 
     with patch.object(monitor, "poll_device", side_effect=count_polls):
-        monitor.monitor_devices(home_id, [sample_device])
+        monitor.monitor_devices([(home_id, sample_device)])
 
     # Should have polled twice before stopping
     assert poll_count == 2
@@ -288,19 +291,20 @@ def test_monitor_tracks_multiple_devices_independently(
     """Monitor tracks polling intervals for multiple devices independently."""
     monitor = DeviceMonitor(mock_api_client, mock_database, monitor_config)
 
+    home_id = "home-456"
     device1_id = "device-1"
     device2_id = "device-2"
 
     # Both start at min interval
-    assert monitor.get_current_interval(device1_id) == monitor_config.min_poll_interval
-    assert monitor.get_current_interval(device2_id) == monitor_config.min_poll_interval
+    assert monitor.get_current_interval(home_id, device1_id) == monitor_config.min_poll_interval
+    assert monitor.get_current_interval(home_id, device2_id) == monitor_config.min_poll_interval
 
     # Increase interval for device1 only
-    monitor.update_interval(device1_id, changed=False)
+    monitor.update_interval(home_id, device1_id, changed=False)
 
     # Device1 interval increased, device2 unchanged
-    assert monitor.get_current_interval(device1_id) > monitor_config.min_poll_interval
-    assert monitor.get_current_interval(device2_id) == monitor_config.min_poll_interval
+    assert monitor.get_current_interval(home_id, device1_id) > monitor_config.min_poll_interval
+    assert monitor.get_current_interval(home_id, device2_id) == monitor_config.min_poll_interval
 
 
 def test_monitor_handles_pagination_in_history(
