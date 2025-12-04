@@ -48,30 +48,19 @@ def test_cli_entry_point_exists(runner):
     assert "Tibber Explorer" in result.output or "Usage:" in result.output
 
 
-def test_config_show_displays_configuration(runner, mock_config, mock_token_manager):
-    """Config show command works."""
-    with (
-        patch("tibber_explorer.cli.get_data_dir"),
-        patch("tibber_explorer.cli.get_cache_dir"),
-        patch("tibber_explorer.cli.Database"),
-    ):
-        result = runner.invoke(cli, ["config", "show"])
-
-        assert result.exit_code == 0
-        # Should display client ID (partial for security)
-        assert "client" in result.output.lower() or "configuration" in result.output.lower()
-
-
-def test_config_info_shows_directories(runner, mock_config, mock_token_manager, tmp_path):
-    """Config info shows paths."""
+def test_config_show_displays_configuration(runner, mock_config, mock_token_manager, tmp_path):
+    """Config show command displays both configuration and system information."""
     with (
         patch("tibber_explorer.cli.get_data_dir", return_value=tmp_path / "data"),
         patch("tibber_explorer.cli.get_cache_dir", return_value=tmp_path / "cache"),
         patch("tibber_explorer.cli.Database"),
     ):
-        result = runner.invoke(cli, ["config", "info"])
+        result = runner.invoke(cli, ["config"])
 
         assert result.exit_code == 0
+        # Should display configuration
+        assert "client" in result.output.lower() or "configuration" in result.output.lower()
+        # Should also display system information
         assert "data" in result.output.lower() or "cache" in result.output.lower()
 
 
@@ -210,7 +199,7 @@ def mock_api_with_homes():
         mock_api = MagicMock()
 
         # Mock homes
-        from tibber_explorer.models import Home, Device, DeviceInfo, SupportedHistory
+        from tibber_explorer.models import Device, DeviceInfo, Home, SupportedHistory
 
         mock_homes = [
             Home(id="home-abc123", name="EFPS13"),
@@ -264,7 +253,7 @@ def test_devices_list_with_home_name(runner, mock_api_with_homes):
         ctx.token_manager.is_token_expired.return_value = False
         mock_ctx.return_value = ctx
 
-        result = runner.invoke(cli, ["devices", "list", "EFPS13"])
+        result = runner.invoke(cli, ["devices", "EFPS13"])
 
         # Should succeed and show devices
         assert result.exit_code == 0
@@ -280,7 +269,7 @@ def test_devices_list_with_home_name_case_insensitive(runner, mock_api_with_home
         ctx.token_manager.is_token_expired.return_value = False
         mock_ctx.return_value = ctx
 
-        result = runner.invoke(cli, ["devices", "list", "efps13"])
+        result = runner.invoke(cli, ["devices", "efps13"])
 
         # Should succeed with case-insensitive match
         assert result.exit_code == 0
@@ -296,7 +285,7 @@ def test_devices_list_with_invalid_home_shows_suggestions(runner, mock_api_with_
         ctx.token_manager.is_token_expired.return_value = False
         mock_ctx.return_value = ctx
 
-        result = runner.invoke(cli, ["devices", "list", "INVALID"])
+        result = runner.invoke(cli, ["devices", "INVALID"])
 
         # Should fail with helpful error
         assert result.exit_code != 0
@@ -319,7 +308,7 @@ def test_homes_list_displays_homes(runner, mock_api_with_homes):
         ctx.token_manager.is_token_expired.return_value = False
         mock_ctx.return_value = ctx
 
-        result = runner.invoke(cli, ["homes", "list"])
+        result = runner.invoke(cli, ["homes"])
 
         # Should succeed and show homes
         assert result.exit_code == 0
@@ -336,7 +325,7 @@ def test_homes_list_with_full_id_option(runner, mock_api_with_homes):
         ctx.token_manager.is_token_expired.return_value = False
         mock_ctx.return_value = ctx
 
-        result = runner.invoke(cli, ["homes", "list", "--full-id"])
+        result = runner.invoke(cli, ["homes", "--full-id"])
 
         # Should succeed and show full IDs
         assert result.exit_code == 0
@@ -355,7 +344,7 @@ def test_homes_list_empty_shows_helpful_message(runner):
         ctx.token_manager.is_token_expired.return_value = False
         mock_ctx.return_value = ctx
 
-        result = runner.invoke(cli, ["homes", "list"])
+        result = runner.invoke(cli, ["homes"])
 
         # Should succeed but show no homes
         assert result.exit_code == 0
@@ -370,6 +359,9 @@ def test_homes_list_empty_shows_helpful_message(runner):
 def test_data_export_with_home_and_device_names(runner, mock_api_with_homes, tmp_path):
     """Test data export with home name and device name (smart resolution)."""
     from datetime import datetime as dt
+
+    from tibber_explorer.models import Device, DeviceInfo, Home, SupportedHistory
+
     with patch("tibber_explorer.cli.AppContext.create") as mock_ctx:
         ctx = MagicMock()
         ctx.get_api_client.return_value = mock_api_with_homes
@@ -386,15 +378,25 @@ def test_data_export_with_home_and_device_names(runner, mock_api_with_homes, tmp
         ctx.database = mock_db
         mock_ctx.return_value = ctx
 
-        output_file = tmp_path / "export.csv"
-        result = runner.invoke(
-            cli, ["data", "export", "EF-GZ3E", "--home-id", "EFPS13", "-o", str(output_file)]
+        # Mock resolve_home and resolve_device to avoid API calls
+        mock_home = Home(id="home-abc123", name="EFPS13")
+        mock_device = Device(
+            id="device-111",
+            info=DeviceInfo(name="EF-GZ3E", brand="Hyundai", model="IONIQ 5"),
+            supported_history=SupportedHistory(resolutions=["HOURLY"]),
         )
 
-        # Should succeed
-        assert result.exit_code == 0
-        # Should show file info with absolute path
-        assert "export.csv" in result.output or str(output_file) in result.output
+        with patch("tibber_explorer.cli.resolve_home", return_value=mock_home):
+            with patch("tibber_explorer.cli.resolve_device", return_value=mock_device):
+                output_file = tmp_path / "export.csv"
+                result = runner.invoke(
+                    cli, ["export", "EFPS13", "EF-GZ3E", "-o", str(output_file)]
+                )
+
+                # Should succeed
+                assert result.exit_code == 0
+                # Should show file info with absolute path
+                assert "export.csv" in result.output or str(output_file) in result.output
 
 
 def test_data_export_with_invalid_device_shows_error(runner, mock_api_with_homes, tmp_path):
@@ -408,7 +410,7 @@ def test_data_export_with_invalid_device_shows_error(runner, mock_api_with_homes
         mock_ctx.return_value = ctx
 
         result = runner.invoke(
-            cli, ["data", "export", "INVALID-DEVICE", "--home-id", "EFPS13", "-o", str(tmp_path / "out.csv")]
+            cli, ["export", "EFPS13", "INVALID-DEVICE", "-o", str(tmp_path / "out.csv")]
         )
 
         # Should fail with helpful error
@@ -450,7 +452,7 @@ def test_viz_plot_with_metric_prefix_resolution(runner, mock_api_with_homes, tmp
             mock_viz.return_value = mock_viz_instance
 
             result = runner.invoke(
-                cli, ["viz", "plot", "EF-GZ3E", "temp", "--home-id", "EFPS13", "-o", str(output_file)]
+                cli, ["viz", "plot", "EFPS13", "EF-GZ3E", "temp", "-o", str(output_file)]
             )
 
             # Should succeed with metric prefix resolution
@@ -478,7 +480,7 @@ def test_viz_plot_with_invalid_metric_shows_suggestions(runner, mock_api_with_ho
         mock_ctx.return_value = ctx
 
         result = runner.invoke(
-            cli, ["viz", "plot", "EF-GZ3E", "invalid_metric", "--home-id", "EFPS13"]
+            cli, ["viz", "plot", "EFPS13", "EF-GZ3E", "invalid_metric"]
         )
 
         # Should fail with helpful error or show available metrics
@@ -516,9 +518,8 @@ def test_viz_plot_with_multiple_metrics(runner, mock_api_with_homes, tmp_path):
                 [
                     "viz",
                     "plot",
-                    "EF-GZ3E",
-                    "--home-id",
                     "EFPS13",
+                    "EF-GZ3E",
                     "--metrics",
                     "temp,humidity",
                     "-o",
@@ -543,7 +544,7 @@ def test_viz_plot_error_when_both_metric_and_metrics_provided(runner, mock_api_w
         mock_ctx.return_value = ctx
 
         result = runner.invoke(
-            cli, ["viz", "plot", "EF-GZ3E", "temp", "--home-id", "EFPS13", "--metrics", "humidity"]
+            cli, ["viz", "plot", "EFPS13", "EF-GZ3E", "temp", "--metrics", "humidity"]
         )
 
         # Should fail with clear error
@@ -561,8 +562,8 @@ def test_viz_plot_error_when_neither_metric_nor_metrics_provided(runner, mock_ap
 
         mock_ctx.return_value = ctx
 
-        result = runner.invoke(cli, ["viz", "plot", "EF-GZ3E", "--home-id", "EFPS13"])
+        result = runner.invoke(cli, ["viz", "plot", "EFPS13", "EF-GZ3E"])
 
-        # Should fail with clear error
+        # Should show usage error
         assert result.exit_code != 0
-        assert ("required" in result.output.lower() or "either" in result.output.lower())
+        assert ("missing required arguments" in result.output.lower() or "usage" in result.output.lower())

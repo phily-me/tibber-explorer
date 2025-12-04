@@ -11,9 +11,13 @@ from tibber_explorer.auth import OAuthClient, TokenManager
 from tibber_explorer.cli_utils import (
     ValidationError,
     console,
+    generate_unique_filename,
+    match_metrics,
+    parse_metric_patterns,
     resolve_device,
     resolve_home,
     resolve_metric,
+    sanitize_metric_name,
     start_oauth_flow,
 )
 from tibber_explorer.client import TibberAPIClient
@@ -86,19 +90,14 @@ def cli(ctx):
 # ============================================================================
 
 
-@cli.group()
-def config():
-    """Configuration commands."""
-    pass
-
-
-@config.command("show")
+@cli.command("config")
 @click.pass_obj
-def config_show(ctx: AppContext):
-    """Show current configuration."""
-    table = Table(title="Configuration")
-    table.add_column("Setting", style="cyan")
-    table.add_column("Value", style="green")
+def config(ctx: AppContext):
+    """Show current configuration and system information."""
+    # Configuration table
+    config_table = Table(title="Configuration")
+    config_table.add_column("Setting", style="cyan")
+    config_table.add_column("Value", style="green")
 
     # Show partial client ID for security
     client_id_display = (
@@ -106,20 +105,17 @@ def config_show(ctx: AppContext):
         if len(ctx.config.client_id) > 10
         else ctx.config.client_id
     )
-    table.add_row("Client ID", client_id_display)
-    table.add_row("Redirect URI", ctx.config.redirect_uri)
-    table.add_row("API Base URL", ctx.config.api_base_url)
+    config_table.add_row("Client ID", client_id_display)
+    config_table.add_row("Redirect URI", ctx.config.redirect_uri)
+    config_table.add_row("API Base URL", ctx.config.api_base_url)
 
-    console.print(table)
+    console.print(config_table)
+    console.print()  # Add spacing between tables
 
-
-@config.command("info")
-@click.pass_obj
-def config_info(ctx: AppContext):
-    """Show system information."""
-    table = Table(title="System Information")
-    table.add_column("Item", style="cyan")
-    table.add_column("Path", style="green")
+    # System information table
+    info_table = Table(title="System Information")
+    info_table.add_column("Item", style="cyan")
+    info_table.add_column("Path", style="green")
 
     # Use absolute paths for clarity
     data_dir = Path(ctx.data_dir).resolve()
@@ -127,12 +123,12 @@ def config_info(ctx: AppContext):
     db_path = (data_dir / "tibber.db").resolve()
     token_path = (cache_dir / "token.json").resolve()
 
-    table.add_row("Data Directory", str(data_dir))
-    table.add_row("Cache Directory", str(cache_dir))
-    table.add_row("Database", str(db_path))
-    table.add_row("Token File", str(token_path))
+    info_table.add_row("Data Directory", str(data_dir))
+    info_table.add_row("Cache Directory", str(cache_dir))
+    info_table.add_row("Database", str(db_path))
+    info_table.add_row("Token File", str(token_path))
 
-    console.print(table)
+    console.print(info_table)
 
 
 # ============================================================================
@@ -169,8 +165,7 @@ def auth_login(ctx: AppContext):
         formatter.success("Authentication successful!")
     except Exception as e:
         formatter.error(
-            f"Authentication failed: {e}",
-            hint="Check your client credentials and try again"
+            f"Authentication failed: {e}", hint="Check your client credentials and try again"
         )
         raise click.Abort()
 
@@ -195,8 +190,7 @@ def auth_status(ctx: AppContext):
         console.print("Status: [red]Expired[/red]")
         console.print(f"Expires: {expires_at}")
         formatter.warning(
-            "Token expired",
-            action="It will be automatically refreshed on next API call"
+            "Token expired", action="It will be automatically refreshed on next API call"
         )
     else:
         console.print("Status: [green]Valid[/green]")
@@ -238,8 +232,7 @@ def auth_refresh(ctx: AppContext):
         formatter.success("Token refreshed successfully")
     except Exception as e:
         formatter.error(
-            f"Refresh failed: {e}",
-            hint="Try logging in again with 'tibber-explorer auth login'"
+            f"Refresh failed: {e}", hint="Try logging in again with 'tibber-explorer auth login'"
         )
         raise click.Abort()
 
@@ -249,16 +242,10 @@ def auth_refresh(ctx: AppContext):
 # ============================================================================
 
 
-@cli.group()
-def homes():
-    """Home management commands."""
-    pass
-
-
-@homes.command("list")
+@cli.command("homes")
 @click.option("--full-id", "-f", is_flag=True, help="Display full home IDs")
 @click.pass_obj
-def homes_list(ctx: AppContext, full_id: bool):
+def homes(ctx: AppContext, full_id: bool):
     """List all Tibber homes."""
     try:
         api = ctx.get_api_client()
@@ -266,12 +253,14 @@ def homes_list(ctx: AppContext, full_id: bool):
 
         if not homes:
             from tibber_explorer.cli_formatting import formatter
+
             formatter.warning("No homes found", action="Check your Tibber account access")
             return
 
         if full_id:
             # Display full IDs, one per line
             from tibber_explorer.cli_formatting import formatter
+
             formatter.info(f"Found {len(homes)} home(s):")
             for home in homes:
                 console.print(f"  [cyan]{home.name}[/cyan]: {home.id}")
@@ -290,6 +279,7 @@ def homes_list(ctx: AppContext, full_id: bool):
 
     except Exception as e:
         from tibber_explorer.cli_formatting import formatter
+
         formatter.error(f"Error fetching homes: {e}")
         raise click.Abort()
 
@@ -299,26 +289,26 @@ def homes_list(ctx: AppContext, full_id: bool):
 # ============================================================================
 
 
-@cli.group()
-def devices():
-    """Device management commands."""
-    pass
-
-
-@devices.command("list")
+@cli.command("devices")
 @click.argument("home_id", required=False)
-@click.option("--all", "-a", is_flag=True, help="Show devices from all homes")
+@click.option("--everywhere", "-e", is_flag=True, help="Show devices from all homes")
 @click.option("--full-id", "-f", is_flag=True, help="Display full device IDs (one per line)")
 @click.pass_obj
-def devices_list(ctx: AppContext, home_id: str | None, all: bool, full_id: bool):
+def devices(ctx: AppContext, home_id: str | None, everywhere: bool, full_id: bool):
     """List devices for a specific home or all homes.
 
-    HOME_ID: The ID of the home (use 'homes list' to get IDs)
+    HOME_ID: The ID of the home (use 'homes' to get IDs)
     """
+    # Validation: check for missing arguments before entering try block
+    if not home_id and not everywhere:
+        click_ctx = click.get_current_context()
+        click.echo(click_ctx.get_help())
+        raise click.Abort()
+
     try:
         api = ctx.get_api_client()
 
-        if all:
+        if everywhere:
             # Fetch devices from all homes
             homes = api.get_homes()
 
@@ -357,14 +347,7 @@ def devices_list(ctx: AppContext, home_id: str | None, all: bool, full_id: bool)
                 console.print(table)
 
         else:
-            # Single home mode
-            if not home_id:
-                console.print("[red]✗ HOME_ID required (or use --all flag)[/red]")
-                console.print("[yellow]Usage: tibber-explorer devices list <HOME_ID>[/yellow]")
-                console.print("[yellow]   or: tibber-explorer devices list --all[/yellow]")
-                raise click.Abort()
-
-            # Resolve home by name or ID (smart resolution)
+            # Single home mode - resolve home by name or ID (smart resolution)
             try:
                 home = resolve_home(home_id, api)
             except ValidationError as e:
@@ -402,19 +385,15 @@ def devices_list(ctx: AppContext, home_id: str | None, all: bool, full_id: bool)
 
 
 # ============================================================================
-# DATA COMMANDS
+# EXPORT COMMAND
 # ============================================================================
 
 
-@cli.group()
-def data():
-    """Historical data commands."""
-    pass
-
-
-@data.command("export")
-@click.argument("device_id")
-@click.option("--home-id", "-h", required=True, help="Home name, ID, or ID prefix")
+@cli.command("export")
+@click.argument("home_id", required=False)
+@click.argument("device_id", required=False)
+@click.option("--all", "-a", is_flag=True, help="Export all devices in the home")
+@click.option("--everywhere", is_flag=True, help="Export all devices from all homes")
 @click.option(
     "--format", "-f", type=click.Choice(["csv", "json"]), default="csv", help="Export format"
 )
@@ -422,36 +401,436 @@ def data():
     "--output", "-o", type=click.Path(), help="Output file path (default: device_<id>.<format>)"
 )
 @click.option("--start", "-s", type=click.DateTime(), help="Start time (ISO format)")
-@click.option("--end", "-e", type=click.DateTime(), help="End time (ISO format)")
+@click.option("--end", type=click.DateTime(), help="End time (ISO format)")
+@click.option(
+    "--metrics",
+    "-m",
+    type=str,
+    help="Comma-separated list of metrics to export (supports glob patterns, ! for exclusion)",
+)
+@click.option("--split", is_flag=True, help="Create separate file per metric (CSV only)")
 @click.pass_obj
-def data_export(
+def export_cmd(
     ctx: AppContext,
-    device_id: str,
-    home_id: str,
+    home_id: str | None,
+    device_id: str | None,
+    all: bool,
+    everywhere: bool,
     format: str,
     output: str | None,
     start: datetime | None,
     end: datetime | None,
+    metrics: str | None,
+    split: bool,
 ):
     """Export device measurements to CSV or JSON.
 
-    DEVICE_ID: Device name, ID, or ID prefix
+    HOME_ID: Home name, ID, or ID prefix (optional if --everywhere is used)
+    DEVICE_ID: Device name, ID, or ID prefix (optional if --all or --everywhere is used)
     """
+    from pathlib import Path
+
     from tibber_explorer.cli_formatting import formatter
     from tibber_explorer.visualization import MeasurementExporter
 
+    # Validation: check flag combinations
+    if everywhere and all:
+        formatter.error(
+            "Cannot use both --all and --everywhere flags",
+            hint="Use either 'data export <home> --all' for one home OR "
+            "'data export --everywhere' for all homes",
+        )
+        raise click.Abort()
+
+    if everywhere and home_id:
+        formatter.error(
+            "Cannot use HOME_ID with --everywhere flag",
+            hint="Use 'data export --everywhere' without HOME_ID to export from all homes",
+        )
+        raise click.Abort()
+
+    if everywhere and device_id:
+        formatter.error(
+            "Cannot use DEVICE_ID with --everywhere flag",
+            hint="Use 'data export --everywhere' to export all devices from all homes",
+        )
+        raise click.Abort()
+
+    if all and device_id:
+        formatter.error(
+            "Cannot specify both DEVICE_ID and --all flag",
+            hint="Use either 'data export <home> <device>' OR 'data export <home> --all'",
+        )
+        raise click.Abort()
+
+    # Validate that --all flag requires HOME_ID
+    if all and not home_id:
+        formatter.error(
+            "Cannot use --all flag without HOME_ID",
+            hint="Use 'export <home> --all' OR 'export --everywhere'",
+        )
+        raise click.Abort()
+
+    # Check for missing arguments - show help instead of error
+    if not device_id and not all and not everywhere:
+        click_ctx = click.get_current_context()
+        click.echo(click_ctx.get_help())
+        raise click.Abort()
+
+    # Validate --split requires CSV format
+    if split and format != "csv":
+        formatter.error(
+            "--split flag requires CSV format",
+            hint="Use '--split --format csv' or remove --split for JSON export",
+        )
+        raise click.Abort()
+
+    # Auto-create output directory if using --split
+    if split and output:
+        output_path = Path(output)
+        if output_path.exists() and output_path.is_file():
+            formatter.error(
+                "--split requires --output to be a directory, not a file",
+                hint="Use --output /path/to/directory/ with --split",
+            )
+            raise click.Abort()
+        # Create directory if it doesn't exist
+        output_path.mkdir(parents=True, exist_ok=True)
+
     try:
-        # Smart resolution for home and device
         api = ctx.get_api_client()
 
-        # Resolve home by name or ID
+        if everywhere:
+            # Export all devices from all homes
+            homes = api.get_homes()
+
+            if not homes:
+                formatter.warning(
+                    "No homes found",
+                    action="Check that your Tibber account has homes configured",
+                )
+                return
+
+            # Determine output directory
+            if output:
+                output_path = Path(output)
+                # If output looks like a file (has extension), use parent directory
+                if output_path.suffix:
+                    output_dir = output_path.parent
+                else:
+                    output_dir = output_path
+                    output_dir.mkdir(parents=True, exist_ok=True)
+            else:
+                output_dir = Path.cwd()
+
+            # Track all exported files
+            all_exported_files = []
+            total_exported = 0
+            total_devices = 0
+
+            for home in homes:
+                devices = api.get_devices(home.id)
+
+                if not devices:
+                    formatter.warning(f"No devices found in home: {home.name}")
+                    continue
+
+                formatter.info(f"Exporting from home: {home.name}")
+
+                for device in devices:
+                    measurements = ctx.database.get_measurements(
+                        device_id=device.id,
+                        start_time=start,
+                        end_time=end,
+                    )
+
+                    if not measurements:
+                        formatter.warning(f"  No measurements for device: {device.name}")
+                        continue
+
+                    # Discover available metrics from measurements
+                    available_metrics = set()
+                    for m in measurements:
+                        available_metrics.update(m.values.keys())
+
+                    # If --metrics provided, match patterns
+                    selected_metrics = None
+                    if metrics:
+                        include_patterns, exclude_patterns = parse_metric_patterns(metrics)
+                        selected_metrics = match_metrics(
+                            available_metrics, include_patterns, exclude_patterns
+                        )
+
+                    exporter = MeasurementExporter()
+
+                    if split:
+                        # Split into separate files per metric
+                        metrics_to_export = (
+                            selected_metrics if selected_metrics else available_metrics
+                        )
+
+                        for metric in sorted(metrics_to_export):
+                            # Filter measurements to only this metric
+                            metric_measurements = []
+                            for m in measurements:
+                                if metric in m.values:
+                                    from tibber_explorer.models import HistoricalDataPoint
+
+                                    metric_measurements.append(
+                                        HistoricalDataPoint(
+                                            timestamp=m.timestamp,
+                                            values={metric: m.values[metric]},
+                                        )
+                                    )
+
+                            # Skip if no data for this metric
+                            if not metric_measurements:
+                                continue
+
+                            # Generate unique filename with home name prefix
+                            sanitized_metric = sanitize_metric_name(metric)
+                            base_name = f"{home.name}_{device.id[:8]}_{sanitized_metric}"
+                            filename = generate_unique_filename(base_name, output_dir, format)
+                            file_path = (output_dir / filename).resolve()
+
+                            # Export to file
+                            if format == "csv":
+                                exporter.export_to_csv_file(
+                                    metric_measurements, device, file_path
+                                )
+                            else:  # json
+                                exporter.export_to_json_file(
+                                    metric_measurements, device, file_path
+                                )
+
+                            all_exported_files.append(file_path)
+                            total_exported += len(metric_measurements)
+
+                        total_devices += 1
+
+                    else:
+                        # Single file export with optional metric filtering
+                        if selected_metrics:
+                            # Filter measurements to selected metrics only
+                            filtered_measurements = []
+                            for m in measurements:
+                                filtered_values = {
+                                    k: v for k, v in m.values.items() if k in selected_metrics
+                                }
+                                if filtered_values:
+                                    from tibber_explorer.models import HistoricalDataPoint
+
+                                    filtered_measurements.append(
+                                        HistoricalDataPoint(
+                                            timestamp=m.timestamp, values=filtered_values
+                                        )
+                                    )
+                            measurements = filtered_measurements
+
+                            if not measurements:
+                                formatter.warning(
+                                    f"  No measurements matched selected metrics for "
+                                    f"device: {device.name}"
+                                )
+                                continue
+
+                        # Generate filename with home name prefix
+                        base_name = f"{home.name}_{device.id[:8]}"
+                        filename = generate_unique_filename(base_name, output_dir, format)
+                        device_output = (output_dir / filename).resolve()
+
+                        # Export data
+                        if format == "csv":
+                            exporter.export_to_csv_file(measurements, device, device_output)
+                        else:  # json
+                            exporter.export_to_json_file(measurements, device, device_output)
+
+                        all_exported_files.append(device_output)
+                        total_exported += len(measurements)
+                        total_devices += 1
+
+            # Show summary
+            if all_exported_files:
+                if split:
+                    formatter.success(f"Exported {len(all_exported_files)} file(s):")
+                    for file_path in all_exported_files:
+                        size = file_path.stat().st_size
+                        formatter.file_info(file_path, size=size)
+                else:
+                    formatter.success(
+                        f"Total: Exported {total_exported} measurements from "
+                        f"{total_devices} device(s) across {len(homes)} home(s)"
+                    )
+                    for file_path in all_exported_files:
+                        formatter.file_info(file_path, size=file_path.stat().st_size)
+            else:
+                formatter.warning("No files exported (no data matched filters)")
+
+            return
+
+        # Resolve home by name or ID (required for non-everywhere mode)
+        assert home_id is not None  # Validation ensures this
         try:
             home = resolve_home(home_id, api)
         except ValidationError as e:
             formatter.error(str(e))
             raise click.Abort()
 
+        if all:
+            # Export all devices in home
+            devices = api.get_devices(home.id)
+
+            if not devices:
+                formatter.warning(
+                    f"No devices found in home: {home.name}",
+                    action="Check that devices are connected to your Tibber account",
+                )
+                return
+
+            # Determine output directory
+            if output:
+                output_path = Path(output)
+                # If output looks like a file (has extension), use parent directory
+                if output_path.suffix:
+                    output_dir = output_path.parent
+                else:
+                    output_dir = output_path
+                    output_dir.mkdir(parents=True, exist_ok=True)
+            else:
+                output_dir = Path.cwd()
+
+            # Track all exported files
+            all_exported_files = []
+            total_exported = 0
+
+            # Export each device
+            for device in devices:
+                measurements = ctx.database.get_measurements(
+                    device_id=device.id,
+                    start_time=start,
+                    end_time=end,
+                )
+
+                if not measurements:
+                    formatter.warning(f"No measurements for device: {device.name}")
+                    continue
+
+                # Discover available metrics from measurements
+                available_metrics = set()
+                for m in measurements:
+                    available_metrics.update(m.values.keys())
+
+                # If --metrics provided, match patterns (only show feedback once per batch)
+                selected_metrics = None
+                if metrics:
+                    include_patterns, exclude_patterns = parse_metric_patterns(metrics)
+                    selected_metrics = match_metrics(
+                        available_metrics, include_patterns, exclude_patterns
+                    )
+
+                exporter = MeasurementExporter()
+
+                if split:
+                    # Split into separate files per metric
+                    metrics_to_export = selected_metrics if selected_metrics else available_metrics
+
+                    for metric in sorted(metrics_to_export):
+                        # Filter measurements to only this metric
+                        metric_measurements = []
+                        for m in measurements:
+                            if metric in m.values:
+                                from tibber_explorer.models import HistoricalDataPoint
+
+                                metric_measurements.append(
+                                    HistoricalDataPoint(
+                                        timestamp=m.timestamp, values={metric: m.values[metric]}
+                                    )
+                                )
+
+                        # Skip if no data for this metric
+                        if not metric_measurements:
+                            continue
+
+                        # Generate unique filename with home name prefix
+                        sanitized_metric = sanitize_metric_name(metric)
+                        base_name = f"{home.name}_{device.id[:8]}_{sanitized_metric}"
+                        filename = generate_unique_filename(base_name, output_dir, format)
+                        file_path = (output_dir / filename).resolve()
+
+                        # Export to file
+                        if format == "csv":
+                            exporter.export_to_csv_file(metric_measurements, device, file_path)
+                        else:  # json
+                            exporter.export_to_json_file(metric_measurements, device, file_path)
+
+                        all_exported_files.append(file_path)
+                        total_exported += len(metric_measurements)
+
+                else:
+                    # Single file export with optional metric filtering
+                    if selected_metrics:
+                        # Filter measurements to selected metrics only
+                        filtered_measurements = []
+                        for m in measurements:
+                            filtered_values = {
+                                k: v for k, v in m.values.items() if k in selected_metrics
+                            }
+                            if filtered_values:
+                                from tibber_explorer.models import HistoricalDataPoint
+
+                                filtered_measurements.append(
+                                    HistoricalDataPoint(
+                                        timestamp=m.timestamp, values=filtered_values
+                                    )
+                                )
+                        measurements = filtered_measurements
+
+                        if not measurements:
+                            formatter.warning(
+                                f"No measurements matched selected metrics for "
+                                f"device: {device.name}"
+                            )
+                            continue
+
+                    # Generate filename with home name prefix
+                    base_name = f"{home.name}_{device.id[:8]}"
+                    filename = generate_unique_filename(base_name, output_dir, format)
+                    device_output = (output_dir / filename).resolve()
+
+                    # Export data
+                    if format == "csv":
+                        exporter.export_to_csv_file(measurements, device, device_output)
+                    else:  # json
+                        exporter.export_to_json_file(measurements, device, device_output)
+
+                    all_exported_files.append(device_output)
+                    total_exported += len(measurements)
+
+            # Show summary
+            if all_exported_files:
+                if split:
+                    formatter.success(f"Exported {len(all_exported_files)} file(s):")
+                    for file_path in all_exported_files:
+                        size = file_path.stat().st_size
+                        formatter.file_info(file_path, size=size)
+                else:
+                    formatter.success(
+                        f"Exported {total_exported} measurements from {len(devices)} device(s)"
+                    )
+                    for file_path in all_exported_files:
+                        formatter.file_info(
+                            file_path,
+                            size=file_path.stat().st_size,
+                            records=total_exported // len(all_exported_files),
+                        )
+            else:
+                formatter.warning("No files exported (no data matched filters)")
+
+            return
+
+        # Single device export
         # Resolve device by name or ID (within home context)
+        assert device_id is not None  # Validation ensures this
         try:
             device = resolve_device(device_id, api, home_id=home.id)
         except ValidationError as e:
@@ -468,30 +847,118 @@ def data_export(
         if not measurements:
             formatter.warning(
                 f"No measurements found for device: {device.name}",
-                action="Try monitoring the device first with 'tibber-explorer monitor start'"
+                action="Try monitoring the device first with 'tibber-explorer monitor start'",
             )
             return
 
-        # Determine output path
-        if not output:
-            output = f"device_{device.id[:8]}.{format}"
+        # Discover available metrics from measurements
+        available_metrics = set()
+        for m in measurements:
+            available_metrics.update(m.values.keys())
 
-        output_path = Path(output).resolve()
+        # If --metrics provided, match patterns
+        selected_metrics = None
+        if metrics:
+            include_patterns, exclude_patterns = parse_metric_patterns(metrics)
+            selected_metrics = match_metrics(available_metrics, include_patterns, exclude_patterns)
 
-        # Export data
+        # Determine output directory and track exported files
+        exported_files = []
+        if output:
+            if split:
+                output_dir = Path(output)
+            else:
+                output_dir = Path(output).parent
+                if output_dir == Path("."):
+                    output_dir = Path.cwd()
+        else:
+            output_dir = Path.cwd()
+
         exporter = MeasurementExporter()
 
-        if format == "csv":
-            exporter.export_to_csv_file(measurements, device, output_path)
-        else:  # json
-            exporter.export_to_json_file(measurements, device, output_path)
+        if split:
+            # Split into separate files per metric
+            metrics_to_export = selected_metrics if selected_metrics else available_metrics
 
-        # Get file size for display
-        file_size = output_path.stat().st_size if output_path.exists() else None
+            for metric in sorted(metrics_to_export):
+                # Filter measurements to only this metric
+                metric_measurements = []
+                for m in measurements:
+                    if metric in m.values:
+                        from tibber_explorer.models import HistoricalDataPoint
 
-        # Display success with file info
-        formatter.success(f"Exported {len(measurements)} measurements")
-        formatter.file_info(output_path, size=file_size, records=len(measurements))
+                        metric_measurements.append(
+                            HistoricalDataPoint(
+                                timestamp=m.timestamp, values={metric: m.values[metric]}
+                            )
+                        )
+
+                # Skip if no data for this metric
+                if not metric_measurements:
+                    continue
+
+                # Generate unique filename
+                sanitized_metric = sanitize_metric_name(metric)
+                base_name = f"device_{device.id[:8]}_{sanitized_metric}"
+                filename = generate_unique_filename(base_name, output_dir, format)
+                file_path = (output_dir / filename).resolve()
+
+                # Export to file
+                if format == "csv":
+                    exporter.export_to_csv_file(metric_measurements, device, file_path)
+                else:  # json
+                    exporter.export_to_json_file(metric_measurements, device, file_path)
+
+                exported_files.append(file_path)
+
+            # Show summary
+            if exported_files:
+                formatter.success(f"Exported {len(exported_files)} file(s):")
+                for file_path in exported_files:
+                    size = file_path.stat().st_size
+                    formatter.file_info(file_path, size=size)
+            else:
+                formatter.warning("No files exported (no data matched filters)")
+
+        else:
+            # Single file export with optional metric filtering
+            if selected_metrics:
+                # Filter measurements to selected metrics only
+                filtered_measurements = []
+                for m in measurements:
+                    filtered_values = {
+                        k: v for k, v in m.values.items() if k in selected_metrics
+                    }
+                    if filtered_values:
+                        from tibber_explorer.models import HistoricalDataPoint
+
+                        filtered_measurements.append(
+                            HistoricalDataPoint(timestamp=m.timestamp, values=filtered_values)
+                        )
+                measurements = filtered_measurements
+
+                if not measurements:
+                    formatter.warning("No measurements matched the selected metrics")
+                    return
+
+            # Determine output path
+            if not output:
+                output = f"device_{device.id[:8]}.{format}"
+
+            output_path = Path(output).resolve()
+
+            # Export data
+            if format == "csv":
+                exporter.export_to_csv_file(measurements, device, output_path)
+            else:  # json
+                exporter.export_to_json_file(measurements, device, output_path)
+
+            # Get file size for display
+            file_size = output_path.stat().st_size if output_path.exists() else None
+
+            # Display success with file info
+            formatter.success(f"Exported {len(measurements)} measurements")
+            formatter.file_info(output_path, size=file_size, records=len(measurements))
 
     except Exception as e:
         formatter.error(f"Error exporting data: {e}")
@@ -505,7 +972,7 @@ def data_export(
 
 @cli.command()
 @click.argument("home_id", required=False)
-@click.option("--all", "-a", is_flag=True, help="Monitor all devices across all homes")
+@click.option("--everywhere", "-e", is_flag=True, help="Monitor all devices across all homes")
 @click.option(
     "--device-id",
     "-d",
@@ -526,7 +993,7 @@ def data_export(
 def monitor(
     ctx: AppContext,
     home_id: str | None,
-    all: bool,
+    everywhere: bool,
     device_id: str | None,
     min_interval: int,
     max_interval: int,
@@ -535,7 +1002,7 @@ def monitor(
 ):
     """Monitor devices in real-time.
 
-    HOME_ID: Home name, ID, or ID prefix (optional if --all is used)
+    HOME_ID: Home name, ID, or ID prefix (optional if --everywhere is used)
     """
     import logging
     import signal
@@ -544,17 +1011,19 @@ def monitor(
     from tibber_explorer.cli_formatting import formatter
     from tibber_explorer.monitoring import DeviceMonitor, MonitorConfig
 
-    # Validation: must provide either home_id or --all, but not both
-    if all and home_id:
-        formatter.error("Cannot use both HOME_ID and --all flag")
+    # Validation: check flag combinations
+    if everywhere and home_id:
+        formatter.error("Cannot use both HOME_ID and --everywhere flag")
         raise click.Abort()
 
-    if not all and not home_id:
-        formatter.error("Must provide either HOME_ID or --all flag")
+    if everywhere and device_id:
+        formatter.error("Cannot use --device-id with --everywhere flag")
         raise click.Abort()
 
-    if all and device_id:
-        formatter.error("Cannot use --device-id with --all flag")
+    # Check for missing arguments - show help instead of error
+    if not everywhere and not home_id:
+        click_ctx = click.get_current_context()
+        click.echo(click_ctx.get_help())
         raise click.Abort()
 
     # Configure logging
@@ -569,7 +1038,7 @@ def monitor(
         api = ctx.get_api_client()
 
         # Collect homes and devices based on flags
-        if all:
+        if everywhere:
             # Monitor all devices across all homes
             homes = api.get_homes()
 
@@ -639,11 +1108,11 @@ def monitor(
             max_poll_interval=max_interval,
         )
 
-        # For --all flag with --watch, we don't support live display yet
-        if all and watch:
+        # For --everywhere flag with --watch, we don't support live display yet
+        if everywhere and watch:
             formatter.warning(
-                "Live display (--watch) is not yet supported with --all flag",
-                action="Use --all without --watch for now",
+                "Live display (--watch) is not yet supported with --everywhere flag",
+                action="Use --everywhere without --watch for now",
             )
             return
 
@@ -776,57 +1245,149 @@ def monitor(
 
 
 # ============================================================================
-# STATS COMMANDS
+# STATS COMMAND
 # ============================================================================
 
 
-@cli.group()
-def stats():
-    """Statistics commands."""
-    pass
-
-
-@stats.command("show")
+@cli.command("stats")
+@click.argument("home_id", required=False)
 @click.argument("device_id", required=False)
-@click.option("--home-id", "-h", required=True, help="Home name, ID, or ID prefix")
-@click.option("--all", "-a", is_flag=True, help="Show stats for all devices")
+@click.option("--all", "-a", is_flag=True, help="Show stats for all devices in the home")
+@click.option("--everywhere", is_flag=True, help="Show stats for all devices from all homes")
 @click.option("--start", "-s", type=click.DateTime(), help="Start time (ISO format)")
-@click.option("--end", "-e", type=click.DateTime(), help="End time (ISO format)")
+@click.option("--end", type=click.DateTime(), help="End time (ISO format)")
 @click.pass_obj
-def stats_show(
+def show(
     ctx: AppContext,
+    home_id: str | None,
     device_id: str | None,
-    home_id: str,
     all: bool,
+    everywhere: bool,
     start: datetime | None,
     end: datetime | None,
 ):
     """Show statistics for device measurements.
 
-    DEVICE_ID: Device name, ID, or ID prefix (required unless --all is used)
+    HOME_ID: Home name, ID, or ID prefix (optional if --everywhere is used)
+    DEVICE_ID: Device name, ID, or ID prefix (optional if --all or --everywhere is used)
     """
     from tibber_explorer.cli_formatting import formatter
     from tibber_explorer.visualization import calculate_statistics
 
-    # Validation: require either device_id OR --all
+    # Validation: check flag combinations
+    if everywhere and all:
+        formatter.error(
+            "Cannot use both --all and --everywhere flags",
+            hint="Use either 'show <home> --all' for one home OR 'show --everywhere' for all homes",
+        )
+        raise click.Abort()
+
+    if everywhere and home_id:
+        formatter.error(
+            "Cannot use HOME_ID with --everywhere flag",
+            hint="Use 'show --everywhere' without HOME_ID to show stats from all homes",
+        )
+        raise click.Abort()
+
+    if everywhere and device_id:
+        formatter.error(
+            "Cannot use DEVICE_ID with --everywhere flag",
+            hint="Use 'show --everywhere' to show stats for all devices from all homes",
+        )
+        raise click.Abort()
+
     if all and device_id:
         formatter.error(
             "Cannot specify both DEVICE_ID and --all flag",
-            hint="Use either 'stats show <device> -h <home>' OR 'stats show --all -h <home>'",
+            hint="Use either 'show <home> <device>' OR 'show <home> --all'",
         )
         raise click.Abort()
 
-    if not all and not device_id:
+    # Validate that --all flag requires HOME_ID
+    if all and not home_id:
         formatter.error(
-            "Either DEVICE_ID or --all flag is required",
-            hint="Usage: 'stats show <device> -h <home>' OR 'stats show --all -h <home>'",
+            "Cannot use --all flag without HOME_ID",
+            hint="Use 'stats <home> --all' OR 'stats --everywhere'",
         )
+        raise click.Abort()
+
+    # Check for missing arguments - show help instead of error
+    if not device_id and not all and not everywhere:
+        click_ctx = click.get_current_context()
+        click.echo(click_ctx.get_help())
         raise click.Abort()
 
     try:
-        # Smart resolution for home
         api = ctx.get_api_client()
 
+        if everywhere:
+            # Show stats for all devices from all homes
+            homes = api.get_homes()
+
+            if not homes:
+                formatter.warning(
+                    "No homes found",
+                    action="Check that your Tibber account has homes configured",
+                )
+                return
+
+            # Process each home
+            for home_idx, home in enumerate(homes):
+                if home_idx > 0:
+                    console.print("\n")  # Add spacing between homes
+
+                devices = api.get_devices(home.id)
+
+                if not devices:
+                    formatter.warning(f"No devices found in home: {home.name}")
+                    continue
+
+                formatter.info(f"Home: {home.name}")
+
+                # Create separate table for each device
+                for device in devices:
+                    measurements = ctx.database.get_measurements(
+                        device_id=device.id,
+                        start_time=start,
+                        end_time=end,
+                    )
+
+                    if not measurements:
+                        formatter.warning(f"  No measurements for device: {device.name}")
+                        continue
+
+                    # Get all available metrics
+                    all_metrics = set()
+                    for m in measurements:
+                        all_metrics.update(m.values.keys())
+
+                    # Calculate statistics for each metric
+                    table = Table(title=f"Statistics - {device.name}")
+                    table.add_column("Metric", style="cyan")
+                    table.add_column("Count", style="green")
+                    table.add_column("Min", style="yellow")
+                    table.add_column("Max", style="yellow")
+                    table.add_column("Avg", style="blue")
+                    table.add_column("Median", style="magenta")
+
+                    for metric in sorted(all_metrics):
+                        stats = calculate_statistics(measurements, metric)
+                        if stats:
+                            table.add_row(
+                                stats.metric_name,
+                                str(stats.count),
+                                f"{stats.min_value:.2f}",
+                                f"{stats.max_value:.2f}",
+                                f"{stats.avg_value:.2f}",
+                                f"{stats.median_value:.2f}",
+                            )
+
+                    console.print(table)
+
+            return
+
+        # Resolve home by name or ID (required for non-everywhere mode)
+        assert home_id is not None  # Validation ensures this
         try:
             home = resolve_home(home_id, api)
         except ValidationError as e:
@@ -955,14 +1516,14 @@ def viz():
 
 
 @viz.command("plot")
+@click.argument("home_id", required=False)
 @click.argument("device_id", required=False)
 @click.argument("metric", required=False)
-@click.option("--home-id", "-h", help="Home name, ID, or ID prefix")
 @click.option(
-    "--all",
+    "--cross-devices",
     "-a",
-    "all_metric",
-    help="Plot this metric for all devices across all homes (e.g., --all battery.level)",
+    "cross_devices_metric",
+    help="Plot this metric across all devices in all homes (e.g., --cross-devices battery.level)",
 )
 @click.option("--metrics", "-m", help="Comma-separated list of metrics (alternative to METRIC)")
 @click.option(
@@ -972,14 +1533,14 @@ def viz():
     help="Output HTML file (default: plot_<device>_<metric>.html)",
 )
 @click.option("--start", "-s", type=click.DateTime(), help="Start time (ISO format)")
-@click.option("--end", "-e", type=click.DateTime(), help="End time (ISO format)")
+@click.option("--end", type=click.DateTime(), help="End time (ISO format)")
 @click.pass_obj
 def viz_plot(
     ctx: AppContext,
+    home_id: str | None,
     device_id: str | None,
     metric: str | None,
-    home_id: str | None,
-    all_metric: str | None,
+    cross_devices_metric: str | None,
     metrics: str | None,
     output: str | None,
     start: datetime | None,
@@ -987,68 +1548,61 @@ def viz_plot(
 ):
     """Create time-series plot for device metrics.
 
-    DEVICE_ID: Device name, ID, or ID prefix (optional if --all is used)
+    HOME_ID: Home name, ID, or ID prefix (optional if --cross-devices is used)
+    DEVICE_ID: Device name, ID, or ID prefix (optional if --cross-devices is used)
     METRIC: Single metric name or prefix (use --metrics for multiple)
 
     Examples:
-      Single device: viz plot <device> <metric> -h <home>
-      Multiple metrics: viz plot <device> --metrics m1,m2 -h <home>
-      All devices comparison: viz plot --all <metric>
+      Single device: viz plot <home> <device> <metric>
+      Multiple metrics: viz plot <home> <device> --metrics m1,m2
+      Cross-device comparison: viz plot --cross-devices <metric>
     """
     from tibber_explorer.cli_formatting import formatter
     from tibber_explorer.visualization import Visualizer
 
     # Validation: check flag combinations
-    if all_metric and device_id:
-        formatter.error("Cannot use both DEVICE_ID and --all option")
+    if cross_devices_metric and device_id:
+        formatter.error("Cannot use both DEVICE_ID and --cross-devices option")
         raise click.Abort()
 
-    if all_metric and metric:
-        formatter.error("Cannot use both METRIC argument and --all option")
+    if cross_devices_metric and metric:
+        formatter.error("Cannot use both METRIC argument and --cross-devices option")
         raise click.Abort()
 
-    if not all_metric and not device_id:
-        formatter.error("Must provide either DEVICE_ID or --all option")
-        raise click.Abort()
-
-    if all_metric and metrics:
+    if cross_devices_metric and metrics:
         formatter.error(
-            "Cannot use --metrics with --all option",
-            hint="Use --all <metric> for single metric comparison",
+            "Cannot use --metrics with --cross-devices option",
+            hint="Use --cross-devices <metric> for single metric comparison",
         )
         raise click.Abort()
 
-    if not all_metric and not home_id:
-        formatter.error("--home-id is required when not using --all")
+    # Validation for conflicting metric options in non-cross-devices mode
+    if not cross_devices_metric and metric and metrics:
+        formatter.error(
+            "Cannot specify both METRIC argument and --metrics option",
+            hint=(
+                "Use either 'viz plot <home> <device> <metric>' OR "
+                "'viz plot <home> <device> --metrics <m1>,<m2>'"
+            ),
+        )
         raise click.Abort()
 
-    # Validation for non-all mode: exactly one of metric or --metrics
-    if not all_metric:
-        if metric and metrics:
-            formatter.error(
-                "Cannot specify both METRIC argument and --metrics option",
-                hint=(
-                    "Use either 'viz plot <device> <metric>' OR "
-                    "'viz plot <device> --metrics <m1>,<m2>'"
-                ),
-            )
-            raise click.Abort()
+    # Check for missing arguments - show help instead of error
+    if not cross_devices_metric and not device_id:
+        click_ctx = click.get_current_context()
+        click.echo(click_ctx.get_help())
+        raise click.Abort()
 
-        if not metric and not metrics:
-            formatter.error(
-                "Either METRIC argument or --metrics option is required",
-                hint=(
-                    "Usage: 'viz plot <device> <metric>' OR "
-                    "'viz plot <device> --metrics <m1>,<m2>'"
-                ),
-            )
-            raise click.Abort()
+    if not cross_devices_metric and not metric and not metrics:
+        click_ctx = click.get_current_context()
+        click.echo(click_ctx.get_help())
+        raise click.Abort()
 
     try:
         api = ctx.get_api_client()
 
-        if all_metric:
-            # --all mode: create comparison plot across all devices
+        if cross_devices_metric:
+            # --cross-devices mode: create comparison plot across all devices
             homes = api.get_homes()
 
             if not homes:
@@ -1089,11 +1643,11 @@ def viz_plot(
 
             # Create comparison plot
             visualizer = Visualizer()
-            fig = visualizer.create_comparison_plot(devices_with_measurements, all_metric)
+            fig = visualizer.create_comparison_plot(devices_with_measurements, cross_devices_metric)
 
             # Save plot
             if not output:
-                output = f"plot_all_{all_metric}.html"
+                output = f"plot_all_{cross_devices_metric}.html"
 
             visualizer.save_plot(fig, Path(output))
 
@@ -1187,9 +1741,7 @@ def viz_plot(
                 output_path = Path(output).resolve()
 
                 # Create multi-metric plot
-                fig = visualizer.create_multi_metric_plot(
-                    measurements, device, resolved_metrics
-                )
+                fig = visualizer.create_multi_metric_plot(measurements, device, resolved_metrics)
                 visualizer.save_plot(fig, output_path)
 
                 # Get file size for display
@@ -1207,7 +1759,7 @@ def viz_plot(
 
 @viz.command("live")
 @click.argument("home_id", required=False)
-@click.option("--all", "-a", is_flag=True, help="Monitor all devices across all homes")
+@click.option("--everywhere", "-e", is_flag=True, help="Monitor all devices across all homes")
 @click.option(
     "--device-id",
     "-d",
@@ -1226,7 +1778,7 @@ def viz_plot(
 def viz_live(
     ctx: AppContext,
     home_id: str | None,
-    all: bool,
+    everywhere: bool,
     device_id: str | None,
     min_interval: int,
     max_interval: int,
@@ -1236,7 +1788,7 @@ def viz_live(
     Shows real-time metric updates combining historical data from database
     with live monitoring data.
 
-    HOME_ID: Home name, ID, or ID prefix (optional if --all is used)
+    HOME_ID: Home name, ID, or ID prefix (optional if --everywhere is used)
     """
     import logging
     import signal
@@ -1245,17 +1797,19 @@ def viz_live(
     from tibber_explorer.display import MetricsDisplay
     from tibber_explorer.monitoring import DeviceMonitor, MonitorConfig
 
-    # Validation: must provide either home_id or --all, but not both
-    if all and home_id:
-        formatter.error("Cannot use both HOME_ID and --all flag")
+    # Validation: check flag combinations
+    if everywhere and home_id:
+        formatter.error("Cannot use both HOME_ID and --everywhere flag")
         raise click.Abort()
 
-    if not all and not home_id:
-        formatter.error("Must provide either HOME_ID or --all flag")
+    if everywhere and device_id:
+        formatter.error("Cannot use --device-id with --everywhere flag")
         raise click.Abort()
 
-    if all and device_id:
-        formatter.error("Cannot use --device-id with --all flag")
+    # Check for missing arguments - show help instead of error
+    if not everywhere and not home_id:
+        click_ctx = click.get_current_context()
+        click.echo(click_ctx.get_help())
         raise click.Abort()
 
     # Configure minimal logging (errors only)
@@ -1269,7 +1823,7 @@ def viz_live(
         api = ctx.get_api_client()
 
         # Collect homes and devices based on flags
-        if all:
+        if everywhere:
             # Monitor all devices across all homes
             homes = api.get_homes()
 
@@ -1293,7 +1847,7 @@ def viz_live(
                 )
                 return
 
-            # For --all mode, we need to track home_id per device
+            # For --everywhere mode, we need to track home_id per device
             # Store as list of (home, devices) tuples
             homes_with_devices = []
             for home in homes:
@@ -1379,7 +1933,7 @@ def viz_live(
             formatter.success("Live visualization stopped")
 
         else:
-            formatter.error("Live visualization with --all flag is not yet supported")
+            formatter.error("Live visualization with --everywhere flag is not yet supported")
             formatter.info("Use with a specific home: viz live <home>")
             raise click.Abort()
 

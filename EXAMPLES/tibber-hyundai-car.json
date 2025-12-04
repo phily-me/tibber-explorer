@@ -1,0 +1,57 @@
+{
+  "id": "aHl1bmRhaSB2ZWhpY2xlOjQ5Zjk2MjUyLTgxNWUtNGM3ZC04MGMzLTRhNGQ3ZGM1MmNiZQ",
+  "externalId": "4ba1d363-b1e2-4c9a-9233-86342c52a75a",
+  "info": {
+    "name": "EF-GZ3E",
+    "brand": "Hyundai",
+    "model": "IONIQ 5"
+  },
+  "supportedHistory": {
+    "resolutions": []
+  },
+  "status": {
+    "lastSeen": "2025-12-02T19:39:01+01:00"
+  },
+  "attributes": [
+    {
+      "id": "vinNumber",
+      "value": "4ba1d363-b1e2-4c9a-9233-86342c52a75a"
+    },
+    {
+      "id": "isOnline",
+      "value": true
+    }
+  ],
+  "capabilities": [
+    {
+      "id": "storage.stateOfCharge",
+      "description": "state of charge",
+      "value": 93,
+      "unit": "%"
+    },
+    {
+      "id": "storage.targetStateOfCharge",
+      "description": "target state of charge",
+      "value": 100,
+      "unit": "%"
+    },
+    {
+      "id": "range.remaining",
+      "description": "estimated remaining driving range",
+      "value": 254000,
+      "unit": "m"
+    },
+    {
+      "id": "connector.status",
+      "description": "vehicle plug status",
+      "value": "connected",
+      "availableValues": ["connected", "disconnected", "unknown"]
+    },
+    {
+      "id": "charging.status",
+      "description": "vehicle charging status",
+      "value": "idle",
+      "availableValues": ["charging", "idle", "unknown"]
+    }
+  ]
+}

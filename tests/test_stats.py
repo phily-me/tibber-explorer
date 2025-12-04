@@ -84,7 +84,7 @@ def test_stats_show_single_device(runner, mock_api_with_homes):
         ctx.database = mock_db
         mock_ctx.return_value = ctx
 
-        result = runner.invoke(cli, ["stats", "show", "EF-GZ3E", "--home-id", "EFPS13"])
+        result = runner.invoke(cli, ["stats", "EFPS13", "EF-GZ3E"])
 
         # Should succeed and show statistics
         assert result.exit_code == 0
@@ -109,7 +109,7 @@ def test_stats_show_all_devices(runner, mock_api_with_homes):
         ctx.database = mock_db
         mock_ctx.return_value = ctx
 
-        result = runner.invoke(cli, ["stats", "show", "--all", "--home-id", "EFPS13"])
+        result = runner.invoke(cli, ["stats", "EFPS13", "--all"])
 
         # Should succeed and show statistics for all devices
         assert result.exit_code == 0
@@ -126,11 +126,11 @@ def test_stats_show_error_when_neither_device_nor_all(runner, mock_api_with_home
 
         mock_ctx.return_value = ctx
 
-        result = runner.invoke(cli, ["stats", "show", "--home-id", "EFPS13"])
+        result = runner.invoke(cli, ["stats", "EFPS13"])
 
-        # Should fail with clear error
+        # Should show usage error
         assert result.exit_code != 0
-        assert ("required" in result.output.lower() or "either" in result.output.lower())
+        assert ("missing required arguments" in result.output.lower() or "usage" in result.output.lower())
 
 
 def test_stats_show_error_when_both_device_and_all(runner, mock_api_with_homes):
@@ -143,7 +143,7 @@ def test_stats_show_error_when_both_device_and_all(runner, mock_api_with_homes):
 
         mock_ctx.return_value = ctx
 
-        result = runner.invoke(cli, ["stats", "show", "EF-GZ3E", "--all", "--home-id", "EFPS13"])
+        result = runner.invoke(cli, ["stats", "EFPS13", "EF-GZ3E", "--all"])
 
         # Should fail with clear error
         assert result.exit_code != 0
@@ -172,10 +172,8 @@ def test_stats_show_with_time_filter(runner, mock_api_with_homes):
             cli,
             [
                 "stats",
-                "show",
-                "EF-GZ3E",
-                "--home-id",
                 "EFPS13",
+                "EF-GZ3E",
                 "--start",
                 "2024-01-01T00:00:00",
                 "--end",
@@ -203,7 +201,7 @@ def test_stats_show_with_empty_measurements(runner, mock_api_with_homes):
         ctx.database = mock_db
         mock_ctx.return_value = ctx
 
-        result = runner.invoke(cli, ["stats", "show", "EF-GZ3E", "--home-id", "EFPS13"])
+        result = runner.invoke(cli, ["stats", "EFPS13", "EF-GZ3E"])
 
         # Should show warning about no measurements
         assert result.exit_code == 0
@@ -229,7 +227,7 @@ def test_stats_show_with_home_name_resolution(runner, mock_api_with_homes):
         mock_ctx.return_value = ctx
 
         # Use home name instead of ID
-        result = runner.invoke(cli, ["stats", "show", "EF-GZ3E", "--home-id", "EFPS13"])
+        result = runner.invoke(cli, ["stats", "EFPS13", "EF-GZ3E"])
 
         # Should succeed with smart home resolution
         assert result.exit_code == 0

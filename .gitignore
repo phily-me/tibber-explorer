@@ -45,6 +45,7 @@ htmlcov/
 # Data
 data/
 *.db
+*.csv
 
 # Tasks (local progress tracking)
 .tasks/
@@ -53,3 +54,4 @@ data/
 .mypy_cache/
 .dmypy.json
 dmypy.json
+.DS_Store

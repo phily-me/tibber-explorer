@@ -69,7 +69,7 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
         </head>
         <body>
             <div class="container">
-                <h1>✓ Authorization Successful!</h1>
+                <h1>Authorization Successful!</h1>
                 <p>You can close this window and return to the terminal.</p>
             </div>
         </body>
@@ -209,6 +209,41 @@ class ValidationError(Exception):
     pass
 
 
+class MutuallyExclusiveOption(click.Option):
+    """Click option that enforces mutual exclusion with other options.
+
+    Usage:
+        @click.option("--foo", cls=MutuallyExclusiveOption, mutually_exclusive=["bar"])
+        @click.option("--bar", cls=MutuallyExclusiveOption, mutually_exclusive=["foo"])
+    """
+
+    def __init__(self, *args, **kwargs):
+        """Initialize the mutually exclusive option.
+
+        Args:
+            mutually_exclusive: List of option names that are mutually exclusive with this one
+        """
+        self.mutually_exclusive = set(kwargs.pop("mutually_exclusive", []))
+        super().__init__(*args, **kwargs)
+
+    def handle_parse_result(self, ctx, opts, args):
+        """Check for mutual exclusion violations during parsing."""
+        # Check if this option was provided
+        current_opt = self.name in opts or any(alias in opts for alias in (self.opts or []))
+
+        # Check for conflicts with mutually exclusive options
+        if current_opt:
+            for mutex_opt in self.mutually_exclusive:
+                if mutex_opt in opts:
+                    # Find the full option name for better error messages
+                    this_opt_name = self.opts[0] if self.opts else self.name
+                    raise click.UsageError(
+                        f"Option {this_opt_name} is mutually exclusive with --{mutex_opt}"
+                    )
+
+        return super().handle_parse_result(ctx, opts, args)
+
+
 def handle_cli_errors(error_msg_prefix: str = "", hints: dict | None = None):
     """Decorator to handle CLI errors consistently.
 
@@ -301,7 +336,7 @@ def validate_home_exists(api_client, home_id: str):
 
     # Home not found - provide helpful error
     raise ValidationError(
-        f"Home not found: {home_id}. Run 'tibber-explorer homes list' to see available homes."
+        f"Home not found: {home_id}. Run 'tibber-explorer homes' to see available homes."
     )
 
 
@@ -325,7 +360,7 @@ def validate_device_exists(api_client, home_id: str, device_id: str):
         if not device:
             raise ValidationError(
                 f"Device not found: {device_id}. "
-                f"Run 'tibber-explorer devices list {home_id}' to see available devices."
+                f"Run 'tibber-explorer devices {home_id}' to see available devices."
             )
 
         return device
@@ -390,7 +425,7 @@ def resolve_home(input_str: str, api_client):
     raise ValidationError(
         f"Home not found: '{input_str}'. "
         f"Available homes: {available}. "
-        f"Run 'tibber-explorer homes list' to see all homes."
+        f"Run 'tibber-explorer homes' to see all homes."
     )
 
 
@@ -487,7 +522,7 @@ def resolve_device(input_str: str, api_client, home_id: str | None = None):
         raise ValidationError(
             f"Device not found: '{input_str}'. "
             f"Available devices: {available}. "
-            f"Run 'tibber-explorer devices list --all' to see all devices."
+            f"Run 'tibber-explorer devices --everywhere' to see all devices."
         )
     else:
         raise ValidationError("No devices found in any home.")
@@ -537,3 +572,125 @@ def resolve_metric(input_str: str, available_metrics: list[str]) -> str:
     # Not found - provide suggestions
     available = ", ".join(available_metrics)
     raise ValidationError(f"Metric not found: '{input_str}'. Available metrics: {available}")
+
+
+def parse_metric_patterns(metrics_str: str) -> tuple[list[str], list[str]]:
+    """Parse metric patterns into includes and excludes.
+
+    Args:
+        metrics_str: Comma-separated list of patterns (e.g., 'battery.*,!battery.capacity')
+
+    Returns:
+        Tuple of (include_patterns, exclude_patterns)
+    """
+    if not metrics_str:
+        return [], []
+
+    patterns = [p.strip() for p in metrics_str.split(",")]
+    includes = [p for p in patterns if not p.startswith("!")]
+    excludes = [p[1:] for p in patterns if p.startswith("!")]
+
+    return includes, excludes
+
+
+def match_metrics(
+    available_metrics: set[str],
+    include_patterns: list[str],
+    exclude_patterns: list[str],
+) -> set[str]:
+    """Match patterns against available metrics.
+
+    Args:
+        available_metrics: Set of available metric names
+        include_patterns: List of glob patterns to include
+        exclude_patterns: List of glob patterns to exclude
+
+    Returns:
+        Set of matched metric names
+
+    Raises:
+        ValidationError: If no metrics match or all are excluded
+    """
+    import fnmatch
+
+    import click
+
+    if not include_patterns:
+        # No include patterns means include all metrics
+        included = available_metrics.copy()
+    else:
+        included = set()
+        for pattern in include_patterns:
+            matches = [m for m in available_metrics if fnmatch.fnmatch(m, pattern)]
+            if not matches:
+                available_list = ", ".join(sorted(available_metrics))
+                raise ValidationError(
+                    f"Pattern '{pattern}' matched no metrics.\nAvailable: {available_list}"
+                )
+            included.update(matches)
+            # Show feedback
+            click.echo(
+                f"Pattern '{pattern}' matched {len(matches)} metric(s): "
+                f"{', '.join(sorted(matches))}"
+            )
+
+    # Apply exclusions
+    excluded = set()
+    for pattern in exclude_patterns:
+        matches = [m for m in included if fnmatch.fnmatch(m, pattern)]
+        excluded.update(matches)
+        if matches:
+            click.echo(f"Excluding {len(matches)} metric(s): {', '.join(sorted(matches))}")
+
+    result = included - excluded
+
+    if not result:
+        raise ValidationError("All metrics excluded by patterns")
+
+    return result
+
+
+def sanitize_metric_name(metric: str) -> str:
+    """Sanitize metric name for use in filename.
+
+    Args:
+        metric: Original metric name (e.g., 'battery.level')
+
+    Returns:
+        Sanitized metric name (e.g., 'battery_level')
+    """
+    import re
+
+    # Replace dots, slashes, backslashes with underscores
+    sanitized = metric.replace(".", "_").replace("/", "_").replace("\\", "_")
+    # Remove other problematic characters
+    sanitized = re.sub(r"[^\w\-]", "_", sanitized)
+    return sanitized
+
+
+def generate_unique_filename(base_name: str, output_dir, format: str) -> str:
+    """Generate unique filename, appending suffix if collision exists.
+
+    Args:
+        base_name: Base filename without extension (e.g., 'device_aHl1bmRh_battery_level')
+        output_dir: Output directory Path object
+        format: File format extension (e.g., 'csv', 'json')
+
+    Returns:
+        Unique filename with extension
+    """
+    from pathlib import Path
+
+    if not isinstance(output_dir, Path):
+        output_dir = Path(output_dir)
+
+    counter = 0
+    while True:
+        if counter == 0:
+            filename = f"{base_name}.{format}"
+        else:
+            filename = f"{base_name}_{counter}.{format}"
+
+        if not (output_dir / filename).exists():
+            return filename
+        counter += 1

@@ -26,6 +26,7 @@ See [Setup Guide](docs/setup.md) for detailed installation instructions.
 - [Setup Guide](docs/setup.md) - Installation and OAuth configuration
 - [Development Guide](docs/development.md) - Development workflow and commands
 - [Architecture](docs/architecture.md) - System design and components
+- [Testing Guide](TESTING.md) - Test suite organization and best practices
 
 ## License
 

@@ -1,0 +1,71 @@
+{
+  "id": "ZWFzZWUgY2hhcmdlcjowOGM0ZmNlMC1iNmYxLTQxMDktOTlmNS04NDMyZGFmZjlmNDg",
+  "externalId": "EHR5J5X7",
+  "info": {
+    "name": "GPEMHLR-01",
+    "brand": "Easee",
+    "model": "Unknown"
+  },
+  "supportedHistory": {
+    "resolutions": []
+  },
+  "status": {
+    "lastSeen": "2025-12-02T22:28:12+01:00"
+  },
+  "attributes": [
+    {
+      "id": "firmwareVersion",
+      "value": "333"
+    },
+    {
+      "id": "serialNumber",
+      "value": "EHR5J5X7"
+    },
+    {
+      "id": "isOnline",
+      "value": true
+    },
+    {
+      "id": "grid.type",
+      "description": "grid earthing system type",
+      "value": "tn",
+      "availableValues": ["it", "tn", "unknown"]
+    },
+    {
+      "id": "colorCode",
+      "value": "Anthracite"
+    }
+  ],
+  "capabilities": [
+    {
+      "id": "grid.phaseCount",
+      "description": "number of phases being used for charging",
+      "value": 3,
+      "unit": ""
+    },
+    {
+      "id": "connector.status",
+      "description": "charger connector status",
+      "value": "connected",
+      "availableValues": ["connected", "disconnected", "unknown"]
+    },
+    {
+      "id": "charging.status",
+      "description": "charger charging status",
+      "value": "idle",
+      "availableValues": ["charging", "idle", "unknown"]
+    },
+    {
+      "id": "charging.current.max",
+      "description": "maximum allowed charge current",
+      "value": 20,
+      "unit": "A"
+    },
+    {
+      "id": "charging.current.offlineFallback",
+      "description": "fallback current if charger goes offline",
+      "value": 6,
+      "unit": "A"
+    }
+  ]
+}

@@ -54,3 +54,9 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
+markers = [
+    "unit: Unit tests with mocked dependencies (fast, no I/O)",
+    "integration: Integration tests with real I/O operations (database, filesystem)",
+    "slow: Slow tests that take more than 1 second to complete",
+]
+addopts = "-v --tb=short"
