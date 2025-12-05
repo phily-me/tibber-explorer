@@ -1,5 +1,6 @@
 """Textual widgets for TUI display."""
 
+import math
 from collections import deque
 
 from textual.app import ComposeResult
@@ -105,6 +106,10 @@ class MetricTile(Widget):
         Args:
             value: New numeric value
         """
+        # Skip invalid values (NaN, infinity)
+        if not math.isfinite(value):
+            return
+
         # Add to history
         self.history.append(value)
 
@@ -121,7 +126,13 @@ class MetricTile(Widget):
 
         # Add temporary highlight class for visual feedback
         self.add_class("changed")
-        self.set_timer(1.0, lambda: self.remove_class("changed"))
+
+        # Schedule highlight removal with safety check
+        def remove_highlight() -> None:
+            if self.is_mounted:
+                self.remove_class("changed")
+
+        self.set_timer(1.0, remove_highlight)
 
     def _create_sparkline(self, width: int = 20) -> str:
         """Create Unicode sparkline from history.
@@ -135,7 +146,11 @@ class MetricTile(Widget):
         if not self.history or len(self.history) < 2:
             return "─" * width
 
-        values = list(self.history)
+        # Filter out any invalid values (NaN, infinity)
+        values = [v for v in self.history if math.isfinite(v)]
+        if len(values) < 2:
+            return "[dim]No valid data[/dim]"
+
         min_val = min(values)
         max_val = max(values)
 
@@ -260,7 +275,8 @@ class MetricsGrid(ScrollableContainer):
 
     def clear_tiles(self) -> None:
         """Remove all metric tiles."""
-        for tile in self.tiles.values():
+        # Use list() to copy values to avoid concurrent modification
+        for tile in list(self.tiles.values()):
             tile.remove()
         self.tiles.clear()
 
@@ -307,7 +323,8 @@ class MetricsGrid(ScrollableContainer):
         self.device_names[device_id] = device_name
 
         # Update all tiles for this device
-        for (dev_id, _), tile in self.tiles.items():
+        # Use list() to copy items to avoid concurrent modification issues
+        for (dev_id, _), tile in list(self.tiles.items()):
             if dev_id == device_id:
                 tile.device_name = device_name
 
@@ -322,7 +339,8 @@ class MetricsGrid(ScrollableContainer):
 
     def _apply_metric_filter(self) -> None:
         """Apply metric filter to show/hide tiles."""
-        for (device_id, metric_name), tile in self.tiles.items():
+        # Use list() to copy items to avoid concurrent modification issues
+        for (device_id, metric_name), tile in list(self.tiles.items()):
             if not self.selected_metrics or metric_name in self.selected_metrics:
                 tile.display = True
             else:

@@ -53,3 +53,18 @@ class SelectionChanged(Message):
         self.homes = homes
         self.devices = devices
         self.metrics = metrics
+
+
+class MonitorError(Message):
+    """Posted when the monitor encounters an error."""
+
+    def __init__(self, error: str, recoverable: bool = True):
+        """Initialize monitor error message.
+
+        Args:
+            error: Error description
+            recoverable: Whether the error is recoverable (can retry)
+        """
+        super().__init__()
+        self.error = error
+        self.recoverable = recoverable

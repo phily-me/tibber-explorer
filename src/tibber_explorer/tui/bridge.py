@@ -10,7 +10,7 @@ from tibber_explorer.client import TibberAPIClient
 from tibber_explorer.models import Device, HistoricalDataPoint
 from tibber_explorer.monitoring import DeviceMonitor, MonitorConfig
 from tibber_explorer.persistence import Database
-from tibber_explorer.tui.messages import MeasurementUpdate
+from tibber_explorer.tui.messages import MeasurementUpdate, MonitorError
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +62,11 @@ class MonitorBridge:
         # Async poller task
         self.poller_task: asyncio.Task | None = None
 
+        # State tracking for safe lifecycle management
+        self._initialized = False
+        self._devices_to_monitor: list[tuple[str, Device]] = []
+        self._thread_error: str | None = None
+
     async def start(self) -> tuple[set[str], dict[str, str], dict[str, str]]:
         """Prepare monitoring and return device info (does NOT start polling yet).
 
@@ -112,6 +117,9 @@ class MonitorBridge:
             display_callback=self._on_measurement_update,
         )
 
+        # Mark as initialized - ready for start_polling()
+        self._initialized = True
+
         # Return discovered devices and their display names
         # Caller should call start_polling() after setting up device names
         return (device_ids, device_display_names, home_names)
@@ -120,10 +128,19 @@ class MonitorBridge:
         """Start the monitor thread and async poller.
 
         Call this AFTER setting up device names from start() return value.
+
+        Raises:
+            RuntimeError: If start() was not called first
         """
-        if not hasattr(self, '_devices_to_monitor') or not self._devices_to_monitor:
+        if not self._initialized:
+            raise RuntimeError("start() must be called before start_polling()")
+
+        if not self._devices_to_monitor:
             logger.warning("No devices to monitor - skipping polling start")
             return
+
+        # Reset thread error state
+        self._thread_error = None
 
         logger.info("Starting monitor thread and poller")
 
@@ -170,8 +187,12 @@ class MonitorBridge:
         """
         try:
             logger.info("Monitor thread started")
+            if self.monitor is None:
+                raise RuntimeError("Monitor not initialized")
             self.monitor.monitor_devices(devices_with_homes)
         except Exception as e:
+            # Capture error for detection by poller
+            self._thread_error = str(e)
             logger.error(f"Monitor thread error: {e}")
         finally:
             logger.info("Monitor thread stopped")
@@ -213,11 +234,27 @@ class MonitorBridge:
         """Poll queue for updates and post Textual messages.
 
         Runs at 10 Hz to check for new measurement updates.
+        Also monitors thread health and posts errors if thread dies.
         """
         logger.info("Queue poller started")
+        thread_death_notified = False
 
         try:
             while not self._stop_event.is_set():
+                # Check if monitor thread died unexpectedly
+                if (
+                    self.monitor_thread is not None
+                    and not self.monitor_thread.is_alive()
+                    and not thread_death_notified
+                ):
+                    thread_death_notified = True
+                    error_msg = self._thread_error or "Monitor thread stopped unexpectedly"
+                    logger.error(f"Monitor thread died: {error_msg}")
+                    self.message_callback(
+                        MonitorError(error_msg, recoverable=True)
+                    )
+                    # Continue polling in case there are queued updates to drain
+
                 try:
                     # Non-blocking queue check
                     update = self.update_queue.get_nowait()
@@ -248,6 +285,9 @@ class MonitorBridge:
     async def stop(self) -> None:
         """Stop monitoring and async poller gracefully."""
         logger.info("Stopping monitor bridge...")
+
+        # Reset state
+        self._initialized = False
 
         # Signal stop
         self._stop_event.set()

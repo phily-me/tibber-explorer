@@ -8,7 +8,7 @@ from textual.binding import Binding
 from tibber_explorer.client import TibberAPIClient
 from tibber_explorer.persistence import Database
 from tibber_explorer.tui.bridge import MonitorBridge
-from tibber_explorer.tui.messages import MeasurementUpdate, SelectionChanged
+from tibber_explorer.tui.messages import MeasurementUpdate, MonitorError, SelectionChanged
 from tibber_explorer.tui.screens import MainScreen
 from tibber_explorer.tui.state import TUIStateManager
 
@@ -161,6 +161,22 @@ class TibberLiveTUI(App):
                     self._update_status_bar()
         except Exception as e:
             logger.warning(f"Error processing measurement: {e}")
+
+    def on_monitor_error(self, message: MonitorError) -> None:
+        """Handle monitor errors - show error to user."""
+        logger.error(f"Monitor error: {message.error}")
+        try:
+            from tibber_explorer.tui.widgets import TUIHeader
+            header = self.query_one(TUIHeader)
+            # Update header to show error state
+            header.styles.background = "darkred"
+            self.notify(
+                f"Monitor error: {message.error}",
+                severity="error",
+                timeout=10,
+            )
+        except Exception as e:
+            logger.warning(f"Could not show error in UI: {e}")
 
     async def start_monitoring(self) -> None:
         """Start the monitoring bridge with current selections."""

@@ -50,12 +50,29 @@ class TUIStateManager:
 
             return state
 
+        except json.JSONDecodeError as e:
+            # State file is corrupted - backup and start fresh
+            logger.error(f"Corrupted state file: {e}")
+            backup_path = self.state_file.with_suffix(".corrupt")
+            try:
+                self.state_file.rename(backup_path)
+                logger.info(f"Backed up corrupted state to {backup_path}")
+            except OSError as backup_err:
+                logger.warning(f"Could not backup corrupted state: {backup_err}")
+            return None
+
+        except PermissionError as e:
+            logger.error(f"Permission denied reading state file: {e}")
+            return None
+
         except Exception as e:
             logger.warning(f"Failed to load state file: {e}")
             return None
 
     def save_state(self, state: dict[str, Any]) -> None:
-        """Save state to file.
+        """Save state to file atomically.
+
+        Uses write-to-temp-then-rename pattern for crash safety.
 
         Args:
             state: State dictionary with selections
@@ -69,14 +86,20 @@ class TUIStateManager:
                 "version": 1,  # Schema version for future migrations
             }
 
-            with open(self.state_file, "w") as f:
+            # Atomic write: write to temp file, then rename
+            temp_file = self.state_file.with_suffix(".tmp")
+            with open(temp_file, "w") as f:
                 json.dump(serializable_state, f, indent=2)
+
+            # Atomic rename (on POSIX systems)
+            temp_file.replace(self.state_file)
 
             logger.info("State saved successfully")
 
-        except Exception as e:
+        except PermissionError as e:
+            logger.error(f"Permission denied writing state file: {e}")
+        except OSError as e:
             logger.error(f"Failed to save state file: {e}")
-            # Fail silently - state persistence is not critical
 
     def clear_state(self) -> None:
         """Clear saved state by deleting the file."""
